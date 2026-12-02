@@ -40,7 +40,7 @@
       "name": null,
       "patch_url": null
     },
-    "body": "This PR makes IBD (and `-reindex` and `-reindex-chainstate`) faster and less resource-intensive.\n\nWhen a coin in the cache (dbcache) is spent and was created since the last flush to the chainstate database (disk), it can be erased from memory immediately. But if the coin had been flushed, it must be marked as spent in memory and retained until the next cache synchronization with the database (a flush or sync event), so the unspent version of the coin can be erased from the database.\n\nSuch a spent coin still occupies a full `cacheCoins` map entry, about 128 bytes plus its share of the bucket array. During IBD, a large part of the cache holds spent coins. All that's needed to record a spent coin is its outpoint (the map key); the coin data isn't used.\n\nThis PR periodically moves spent coin entries out of the map into a sorted vector of `COutPoint`s (36 bytes each), with a small blocked bloom filter in front of it (2-4 bytes per entry). This cuts the memory per spent coin from about 140 bytes to about 40. The cache can hold more total coins between flushes, so there are fewer cache-full flushes, fewer cache misses, and fewer chainstate (LevelDB) reads and writes. More coins are created and spent within a single flush cycle, so they never reach the chainstate database at all.\n\nCompaction runs when the number of spent entries in the map reaches a threshold, about 1M for default dbcache, scaled with the cache size. The spents are sorted and merged into a new vector as they're removed from the map. As the cache continues to fill, when the number of spent coins in the map reaches 20% of the vector size, we run another compaction cycle. Each cycle adds to the vector but frees space from the map, for a net space gain. The 20% choice balances avoiding many uncompacted spents in the map versus the overhead of updating (adding to) the vector. It's a fixed percentage because we want the space savings to scale with the overhead of vector growing and sorting. A minor tweak is that if the growth would exceed the initial threshold, we limit it to the threshold (we don't want the number of spents in the map to ever exceed the threshold). During a single flush cycle, compaction may run about 10 times (3 to 18 in my runs).\n\nThe downside of compacting spents is that when a coin isn't found in the map, we must now check the compacted spents list before looking in the chainstate (disk) database. Checking the spents list has two parts. First, we check the bloom filter. If the filter returns false (not found), then we go directly to disk. This happens most of the time. If the filter returns true, it could be a false positive (measured rate 0.025%), so we must binary-search the vector. (If found there, it's treated the same as finding a spent coin in the map. If not found, we go to disk.) This filter check is fast since it accesses a single CPU cache line (much faster than binary search of a large vector).\n\nAt flush or sync, the vector is passed to `BatchWrite()` along with the cursor (used to iterate the map's dirty entries). `BatchWrite()` treats the vector's outpoints the same as spent coins in the map (they're erased from the chainstate).\n\nCompaction is enabled only for the main coins cache (`CoinsTip()`). The per-block cache, mempool views, and other `CCoinsViewCache` instances are unchanged. There's no new config option.\n\nWall-clock time reduction isn't the only or even necessarily the biggest benefit of this patch. It reduces disk writes, which reduces SSD wear. The lower disk I/O and CPU use reduce resource competition with other services running on the same system. It's just a more efficient use of memory, and thus I/O bandwidth and CPU.\n\nResults, mainnet `-reindex-chainstate`, dbcache=1000:\n\n| hardware | wall-clock improvement |\n|---|---|\n| Raspberry Pi 4, USB SSD, to height 600k | −12.6% (54.6 h vs 62.4 h) |\n| SATA HDD, to height 974k | −5.3% (8:14 vs 8:42) [^1] |\n| NVMe SSD, to height 974k | −2.1% (2:22 vs 2:25) |\n\nOn the NVMe SSD, CPU time is 8% lower and SMART-measured device writes are 15% lower (678 vs 798 GB). On the desktop runs, flushes drop by about 30%. LevelDB reads drop 11% on the NVMe SSD and 6% on the Pi. The wall clock win is largest on slow storage, since each avoided read costs more there. Details are in [^2].\n\nCrash safety: the erases are still part of the same atomic batch write, so the on-disk invariant is unchanged. If a compacted coin is re-created (in a reorg), the map entry takes precedence, and `RemoveShadowedSpents()` removes the stale vector entry before each `BatchWrite()`. `feature_dbcrash.py` caught this case in an earlier version.\n\nConcurrency with #35295's prevout fetchers: the new lookup paths are read-only, and the vector and filter are only modified after `StopFetching()` has joined the workers.\n\nSummary of commits:\n\n1. `coins: track spent cache entries on a separate linked list` lets spent entries be gathered without scanning the map. No behavior change.\n2. `coins: add sorted outpoint vector to hold spent cache entries` is the core change: compaction, lookups, the `BatchWrite()` spents parameter, and `RemoveShadowedSpents()`. It's disabled by default.\n3. `test, fuzz: exercise spent-coin compaction aggressively`. The fuzz targets now read a compaction threshold from the input, so existing qa-assets seeds for these targets are interpreted differently.\n4. `validation: enable spent-coin compaction for the coins tip cache` sets the threshold from the dbcache size, and caps the large-cache flush trigger at 95% to leave room for a compaction.\n5. `coins: add a blocked bloom filter in front of compact-spents lookups` cuts the cost of a lookup for a coin that isn't in the map (avoids binary search).\n6. `validation: log estimated in-use coins cache memory in UpdateTip` is optional. With compaction, the `cache=` figure in the log steps up and then plateaus, because freed map nodes stay in the pool's free lists. This adds a `cache_used=` estimate alongside it.\n\n[^1]: Master was run twice (8:45 and 8:39, a 1.2% difference). The master time shown is the mean.\n[^2]: (link to a comment with full tables: CPU, writes, flushes, lookups, hardware, protocol; Pi HDD to be added.)",
+    "body": "This PR makes IBD (and `-reindex` and `-reindex-chainstate`) faster and less resource-intensive.\n\nWhen a coin in the cache (dbcache) is spent and was created since the last flush to the chainstate database (disk), it can be erased from memory immediately. But if the coin had been flushed, it must be marked as spent in memory and retained until the next cache synchronization with the database (a flush or sync event), so the unspent version of the coin can be erased from the database.\n\nSuch a spent coin still occupies a full `cacheCoins` map entry, about 128 bytes plus its share of the bucket array. During IBD, a large part of the cache holds spent coins. All that's needed to record a spent coin is its outpoint (the map key); the coin data isn't used.\n\nThis PR periodically moves spent coin entries out of the map into a sorted vector of `COutPoint`s (36 bytes each), with a small blocked bloom filter in front of it (2-4 bytes per entry). This cuts the memory per spent coin from about 140 bytes to about 40. The cache can hold more total coins between flushes, so there are fewer cache-full flushes, fewer cache misses, and fewer chainstate (LevelDB) reads and writes. More coins are created and spent within a single flush cycle, so they never reach the chainstate database at all.\n\nCompaction runs when the number of spent entries in the map reaches a threshold, about 1M for default dbcache, scaled with the cache size. The spents are sorted and merged into a new vector as they're removed from the map. As the cache continues to fill, when the number of spent coins in the map reaches 20% of the vector size, we run another compaction cycle. Each cycle adds to the vector but frees space from the map, for a net space gain. The 20% choice balances avoiding many uncompacted spents in the map versus the overhead of updating (adding to) the vector. It's a fixed percentage because we want the space savings to scale with the overhead of vector growing and sorting. A minor tweak is that if the growth would exceed the initial threshold, we limit it to the threshold (we don't want the number of spents in the map to ever exceed the threshold). During a single flush cycle, compaction may run about 10 times (3 to 18 in my runs).\n\nThe downside of compacting spents is that when a coin isn't found in the map, we must now check the compacted spents list before looking in the chainstate (disk) database. Checking the spents list has two parts. First, we check the bloom filter. If the filter returns false (not found), then we go directly to disk. This happens most of the time. If the filter returns true, it could be a false positive (measured rate 0.025%), so we must binary-search the vector. (If found there, it's treated the same as finding a spent coin in the map. If not found, we go to disk.) This filter check is fast since it accesses a single CPU cache line (much faster than binary search of a large vector).\n\nAt flush or sync, the vector is passed to `BatchWrite()` along with the cursor (used to iterate the map's dirty entries). `BatchWrite()` treats the vector's outpoints the same as spent coins in the map (they're erased from the chainstate).\n\nCompaction is enabled only for the main coins cache (`CoinsTip()`). The per-block cache, mempool views, and other `CCoinsViewCache` instances are unchanged. There's no new config option.\n\nWall-clock time reduction isn't the only or even necessarily the biggest benefit of this patch. It reduces disk writes, which reduces SSD wear. The lower disk I/O and CPU use reduce resource competition with other services running on the same system. It's just a more efficient use of memory, and thus I/O bandwidth and CPU.\n\nResults, mainnet `-reindex-chainstate`, dbcache=1000:\n\n| hardware | wall-clock improvement |\n|---|---|\n| Raspberry Pi 4, USB SSD, to height 600k | −12.6% (54.6 h vs 62.4 h) |\n| SATA HDD, to height 974k | −5.3% (8:14 vs 8:42) [^1] |\n| NVMe SSD, to height 974k | −2.1% (2:22 vs 2:25) |\n\nOn the NVMe SSD, CPU time is 8% lower and SMART-measured device writes are 15% lower (678 vs 798 GB). On the desktop runs, flushes drop by about 30%. LevelDB reads drop 11% on the NVMe SSD and 6% on the Pi. The wall clock win is largest on slow storage, since each avoided read costs more there. Details are in [^2].\n\nCrash safety: the erases are still part of the same atomic batch write, so the on-disk invariant is unchanged. If a compacted coin is re-created (in a reorg), the map entry takes precedence, and `RemoveShadowedSpents()` removes the stale vector entry before each `BatchWrite()`. `feature_dbcrash.py` caught this case in an earlier version.\n\nConcurrency with #35295's prevout fetchers: the new lookup paths are read-only, and the vector and filter are only modified after `StopFetching()` has joined the workers.\n\nSummary of commits:\n\n1. `coins: track spent cache entries on a separate linked list` lets spent entries be gathered without scanning the map. No behavior change.\n2. `coins: add sorted outpoint vector to hold spent cache entries` is the core change: compaction, lookups, the `BatchWrite()` spents parameter, and `RemoveShadowedSpents()`. It's disabled by default.\n3. `test, fuzz: exercise spent-coin compaction aggressively`. The fuzz targets now read a compaction threshold from the input, so existing qa-assets seeds for these targets are interpreted differently.\n4. `validation: enable spent-coin compaction for the coins tip cache` sets the threshold from the dbcache size, and caps the large-cache flush trigger at 95% to leave room for a compaction.\n5. `coins: add a blocked bloom filter in front of compact-spents lookups` cuts the cost of a lookup for a coin that isn't in the map (avoids binary search).\n6. `validation: log estimated in-use coins cache memory in UpdateTip` is optional. With compaction, the `cache=` figure in the log steps up and then plateaus, because freed map nodes stay in the pool's free lists. This adds a `cache_used=` estimate alongside it.\n\n[^1]: Master was run twice (8:45 and 8:39, a 1.2% difference). The master time shown is the mean.\n[^2]: [(link to a comment with full tables: CPU, writes, flushes, lookups, hardware, protocol; Pi HDD to be added.)](https://github.com/bitcoin/bitcoin/pull/37038#issuecomment-7330016835)",
     "labels": [
       {
         "id": 97470796,
@@ -52,7 +52,7 @@
       }
     ],
     "created_at": "2026-12-01T23:58:26Z",
-    "updated_at": "2026-12-01T23:59:54Z",
+    "updated_at": "2026-12-02T00:06:22Z",
     "mergeable": true,
     "mergeable_state": "blocked",
     "merged": false,
@@ -303,7 +303,7 @@
         "watchers_count": 90791,
         "size": 334071,
         "default_branch": "master",
-        "open_issues_count": 844,
+        "open_issues_count": 845,
         "is_template": false,
         "topics": [
           "bitcoin",
@@ -353,7 +353,7 @@
     "changed_files": 11,
     "commits": 6,
     "review_comments": 0,
-    "comments": 2
+    "comments": 3
   },
   "events": [
     {
@@ -745,6 +745,64 @@
         "patch_url": null
       },
       "html_url": "https://github.com/bitcoin/bitcoin/pull/37038#issuecomment-7330016835",
+      "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37038"
+    },
+    {
+      "event": "commented",
+      "id": 7330060760,
+      "node_id": "IC_kwDOABII588AAAABtOfZ2A",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/comments/7330060760",
+      "actor": {
+        "login": "LarryRuane",
+        "id": 8321330,
+        "node_id": "MDQ6VXNlcjgzMjEzMzA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/8321330?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/LarryRuane",
+        "html_url": "https://github.com/LarryRuane",
+        "followers_url": "https://api.github.com/users/LarryRuane/followers",
+        "following_url": "https://api.github.com/users/LarryRuane/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/LarryRuane/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/LarryRuane/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/LarryRuane/subscriptions",
+        "organizations_url": "https://api.github.com/users/LarryRuane/orgs",
+        "repos_url": "https://api.github.com/users/LarryRuane/repos",
+        "events_url": "https://api.github.com/users/LarryRuane/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/LarryRuane/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-02T00:02:04Z",
+      "updated_at": "2026-12-02T00:02:04Z",
+      "author_association": "CONTRIBUTOR",
+      "body": "Non-required reading: Some of my earlier attempts to use cache memory more efficiently by handling spent coins differently. These didn't work out:\n\n- Writing spent coins to LevelDB early, ahead of the regular flush. This naive attempt breaks crash consistency, since the chainstate on disk has to match its best block.\n- Changing `CCoinsCacheEntry` to hold a `Coin*` (null for spent). Elegant, but the gain was small, because most of a spent entry's cost is the map node itself. It also needed twice as many allocations (although the pool allocator makes them cheap) and an extra CPU cache line fetch on every coin access (which is a bigger problem).\n- Moving each coin into a separate `std::unordered_set` as soon as it's spent. This needs no thresholds or batching, but too much code (especially test code) depends on spent entries being able to exist in the map, and I never got it working. I also measured a set in place of this PR's vector and filter (keeping spent coins in the map). It would take about 60 bytes per spent coin vs about 38 here.\n- Writing spent outpoints to a separate LevelDB table that's cleared at startup and applied at flush time (each entry becomes an erase in the main table). LevelDB writes need large batches to perform well, so like this PR it batched spents once a threshold was reached. It worked for `-reindex-chainstate`, but it was slower than keeping them in memory and got slower as the sync went on.",
+      "user": {
+        "login": "LarryRuane",
+        "id": 8321330,
+        "node_id": "MDQ6VXNlcjgzMjEzMzA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/8321330?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/LarryRuane",
+        "html_url": "https://github.com/LarryRuane",
+        "followers_url": "https://api.github.com/users/LarryRuane/followers",
+        "following_url": "https://api.github.com/users/LarryRuane/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/LarryRuane/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/LarryRuane/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/LarryRuane/subscriptions",
+        "organizations_url": "https://api.github.com/users/LarryRuane/orgs",
+        "repos_url": "https://api.github.com/users/LarryRuane/repos",
+        "events_url": "https://api.github.com/users/LarryRuane/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/LarryRuane/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "html_url": "https://github.com/bitcoin/bitcoin/pull/37038#issuecomment-7330060760",
       "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37038"
     }
   ],
