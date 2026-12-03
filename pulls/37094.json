@@ -1,0 +1,854 @@
+{
+  "type": "pull",
+  "pull": {
+    "url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/37094",
+    "id": 5630053718,
+    "node_id": "PR_kwDOABII588AAAABT5PNVg",
+    "html_url": "https://github.com/bitcoin/bitcoin/pull/37094",
+    "diff_url": "https://github.com/bitcoin/bitcoin/pull/37094.diff",
+    "patch_url": "https://github.com/bitcoin/bitcoin/pull/37094.patch",
+    "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37094",
+    "commits_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/37094/commits",
+    "review_comments_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/37094/comments",
+    "review_comment_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/comments%7B/number%7D",
+    "comments_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37094/comments",
+    "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/29ed3015f8dc42bafe6fec1ccd9762c72109af6b",
+    "number": 37094,
+    "state": "open",
+    "locked": false,
+    "maintainer_can_modify": true,
+    "title": "validation: validate assumeutxo snapshots with a single chainstate",
+    "user": {
+      "login": "fjahr",
+      "id": 1322187,
+      "node_id": "MDQ6VXNlcjEzMjIxODc=",
+      "avatar_url": "https://avatars.githubusercontent.com/u/1322187?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/fjahr",
+      "html_url": "https://github.com/fjahr",
+      "followers_url": "https://api.github.com/users/fjahr/followers",
+      "following_url": "https://api.github.com/users/fjahr/following%7B/other_user%7D",
+      "gists_url": "https://api.github.com/users/fjahr/gists%7B/gist_id%7D",
+      "starred_url": "https://api.github.com/users/fjahr/starred%7B/owner%7D%7B/repo%7D",
+      "subscriptions_url": "https://api.github.com/users/fjahr/subscriptions",
+      "organizations_url": "https://api.github.com/users/fjahr/orgs",
+      "repos_url": "https://api.github.com/users/fjahr/repos",
+      "events_url": "https://api.github.com/users/fjahr/events%7B/privacy%7D",
+      "received_events_url": "https://api.github.com/users/fjahr/received_events",
+      "type": "User",
+      "site_admin": false,
+      "name": null,
+      "patch_url": null
+    },
+    "body": "Assumeutxo currently needs two `Chainstate` objects, and validation code has to pay attention to that everywhere with chainstate roles, target blocks, a second set of block index candidates and role-aware notifications. This PR removes all of it and keeps the feature complete, including the background validation of the snapshot.\n\nThe idea is simple. Validating a snapshot never really needed chain selection. It connects a fixed list of blocks and compares one hash at the end, so it needs neither a `Chainstate` nor a place in validation.\n\nWhat this change does:\n\n- Validation only works on a single `Chainstate` again. `loadtxoutset` moves the coins of the snapshot into it in place.\n- A new class in the node, `node::HistoricalReplayVerifier`, validates the snapshot on its own thread. It connects the blocks before the snapshot to the coins the chainstate had before and compares the UTXO set hash at the end.\n- All the code that only existed for handling the second chainstate is deleted.\n\n`validation.cpp` shrinks by more than 500 lines and the kernel sources by about 50. Outside of tests the code gets smaller overall, and that includes the new verifier. With this, assumeutxo stops being something most validation changes have to take into account.\n\nThe concerns people raised about the implementation, and how this answers them:\n\n- *Validation has to reason about several chainstates.* There is only one now, and the accessors for a validated and a historical chainstate are gone. The object is created once and never replaced, so code can keep a reference to it. A new block goes through chain selection once and not once per chainstate. Validating the snapshot is one small class in the node that validation never calls. It can't select a chain, reorganize or touch the mempool. The only validation code it runs is `ConnectBlock()` with its own coins, and `ConnectBlock()` no longer knows anything about snapshots.\n- *Unrelated validation work kept running into assumeutxo.* The cases that came up over time share a cause, and that cause is gone. There is one set of block index candidates, so no second set can hold a block index entry while it is changed. Connecting a block, the tip log, the fork warnings and the tip notifications no longer check which chainstate they run for. One accessor says whether the chain is based on a snapshot that is not validated yet, and it changes the moment the validation completes, without a restart. The UTXO set is hashed once, and a restart afterwards only cleans up the directories.\n- *The kernel library has to carry the complexity.* The verifier is not part of the kernel library, and notifications no longer carry a chainstate role. An application built on the kernel sees one chainstate.\n- *`cs_main` is held for minutes while the UTXO set is hashed.* The verifier hashes without holding it.\n- *Code outside of validation has to know about chainstate roles.* Wallets, indexes and ZMQ get `BlockConnected` without a role, and indexes follow a single accessor.\n\nA few things to note:\n\n- \"Single chainstate\" refers to the `Chainstate` object. While a snapshot is validated there are still two coins databases on disk, in the same directories as on master, and `getchainstates` still reports both. A datadir with a loaded snapshot needs no migration.\n- The snapshot loader is left as it is. `loadtxoutset` still fills a temporary `Chainstate` with the coins of the snapshot and then moves them into the real one. The temporary object never leaves the loader.\n\nThe following behavior changes compared to master are intentional:\n\n- `loadtxoutset` no longer accepts a snapshot while the node's tip is on a stale branch. The snapshot's block has to be a descendant of the tip. Background validation then only ever connects blocks, so the cases where it first had to disconnect a stale branch are gone.\n- The node starts the background validation, validation itself does not. An application built on the kernel library that opens a datadir with a snapshot keeps working on it and leaves it unvalidated. On master `ProcessNewBlock()` advances the background validation.\n- Indexes no longer get notifications for the blocks before the snapshot. Their sync thread stays active while a snapshot is validated and indexes each block once the verifier has written it to disk, so an index is never ahead of the verifier after an unclean shutdown. `getindexinfo` reports them as not synced until they have reached the tip. The sync thread reads the verifier's progress from `ChainstateManager`, the same way the loop already reads the chain. If this sounds like a architectural regression, #24230 moves that loop out of index code into the node, and this wait would move with it.\n- A pruned node no longer splits its `-prune` target in half while a snapshot is validated. A prune lock protects the blocks the verifier still needs, and the pruning code has no snapshot rule left.\n\nAlso, this is my fourth big iteration of this concept and the one that I think strikes the best balance but a lot of tweaks to the approach are possible depending on what people prefer. And there are lots of good follow-ups that I left out here like for example shrinking kernel awareness to almost none is possible at the cost of expanding the interface of the kernel. Or connecting the historical blocks with minimized holding of `cs_main` and keeping requests for those blocks from delaying blocks for the tip.\n\nI couldn't check everything yet, but for now fixes #37056, fixes #37064, fixes #37070, fixes #37071, fixes #37079, fixes #37050, fixes #37053, fixes #37072, fixes #37076, fixes #37078, fixes #36495, fixes #36562, fixes #36939, fixes #32029.",
+    "labels": [
+      {
+        "id": 118379652,
+        "node_id": "MDU6TGFiZWwxMTgzNzk2NTI=",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/labels/Validation",
+        "name": "Validation",
+        "color": "6060aa",
+        "default": false
+      }
+    ],
+    "created_at": "2026-12-03T15:58:53Z",
+    "updated_at": "2026-12-03T15:59:36Z",
+    "mergeable": true,
+    "mergeable_state": "blocked",
+    "merged": false,
+    "merge_commit_sha": "0780dc550acd06aabb3f68df46e41d0e119fbd39",
+    "assignees": [],
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "rebaseable": true,
+    "head": {
+      "label": "fjahr:2026-12-au-verifier",
+      "ref": "2026-12-au-verifier",
+      "sha": "29ed3015f8dc42bafe6fec1ccd9762c72109af6b",
+      "user": {
+        "login": "fjahr",
+        "id": 1322187,
+        "node_id": "MDQ6VXNlcjEzMjIxODc=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/1322187?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/fjahr",
+        "html_url": "https://github.com/fjahr",
+        "followers_url": "https://api.github.com/users/fjahr/followers",
+        "following_url": "https://api.github.com/users/fjahr/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/fjahr/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/fjahr/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/fjahr/subscriptions",
+        "organizations_url": "https://api.github.com/users/fjahr/orgs",
+        "repos_url": "https://api.github.com/users/fjahr/repos",
+        "events_url": "https://api.github.com/users/fjahr/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/fjahr/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "repo": {
+        "id": 196253948,
+        "node_id": "MDEwOlJlcG9zaXRvcnkxOTYyNTM5NDg=",
+        "name": "bitcoin",
+        "full_name": "fjahr/bitcoin",
+        "owner": {
+          "login": "fjahr",
+          "id": 1322187,
+          "node_id": "MDQ6VXNlcjEzMjIxODc=",
+          "avatar_url": "https://avatars.githubusercontent.com/u/1322187?v=4",
+          "gravatar_id": "",
+          "url": "https://api.github.com/users/fjahr",
+          "html_url": "https://github.com/fjahr",
+          "followers_url": "https://api.github.com/users/fjahr/followers",
+          "following_url": "https://api.github.com/users/fjahr/following%7B/other_user%7D",
+          "gists_url": "https://api.github.com/users/fjahr/gists%7B/gist_id%7D",
+          "starred_url": "https://api.github.com/users/fjahr/starred%7B/owner%7D%7B/repo%7D",
+          "subscriptions_url": "https://api.github.com/users/fjahr/subscriptions",
+          "organizations_url": "https://api.github.com/users/fjahr/orgs",
+          "repos_url": "https://api.github.com/users/fjahr/repos",
+          "events_url": "https://api.github.com/users/fjahr/events%7B/privacy%7D",
+          "received_events_url": "https://api.github.com/users/fjahr/received_events",
+          "type": "User",
+          "site_admin": false,
+          "name": null,
+          "patch_url": null
+        },
+        "private": false,
+        "html_url": "https://github.com/fjahr/bitcoin",
+        "description": "Bitcoin Core integration/staging tree",
+        "fork": true,
+        "url": "https://api.github.com/repos/fjahr/bitcoin",
+        "archive_url": "https://api.github.com/repos/fjahr/bitcoin/%7Barchive_format%7D%7B/ref%7D",
+        "assignees_url": "https://api.github.com/repos/fjahr/bitcoin/assignees%7B/user%7D",
+        "blobs_url": "https://api.github.com/repos/fjahr/bitcoin/git/blobs%7B/sha%7D",
+        "branches_url": "https://api.github.com/repos/fjahr/bitcoin/branches%7B/branch%7D",
+        "collaborators_url": "https://api.github.com/repos/fjahr/bitcoin/collaborators%7B/collaborator%7D",
+        "comments_url": "https://api.github.com/repos/fjahr/bitcoin/comments%7B/number%7D",
+        "commits_url": "https://api.github.com/repos/fjahr/bitcoin/commits%7B/sha%7D",
+        "compare_url": "https://api.github.com/repos/fjahr/bitcoin/compare/%7Bbase%7D...%7Bhead%7D",
+        "contents_url": "https://api.github.com/repos/fjahr/bitcoin/contents/%7B+path%7D",
+        "contributors_url": "https://api.github.com/repos/fjahr/bitcoin/contributors",
+        "deployments_url": "https://api.github.com/repos/fjahr/bitcoin/deployments",
+        "downloads_url": "https://api.github.com/repos/fjahr/bitcoin/downloads",
+        "events_url": "https://api.github.com/repos/fjahr/bitcoin/events",
+        "forks_url": "https://api.github.com/repos/fjahr/bitcoin/forks",
+        "git_commits_url": "https://api.github.com/repos/fjahr/bitcoin/git/commits%7B/sha%7D",
+        "git_refs_url": "https://api.github.com/repos/fjahr/bitcoin/git/refs%7B/sha%7D",
+        "git_tags_url": "https://api.github.com/repos/fjahr/bitcoin/git/tags%7B/sha%7D",
+        "git_url": "git://github.com/fjahr/bitcoin.git",
+        "issue_comment_url": "https://api.github.com/repos/fjahr/bitcoin/issues/comments%7B/number%7D",
+        "issue_events_url": "https://api.github.com/repos/fjahr/bitcoin/issues/events%7B/number%7D",
+        "issues_url": "https://api.github.com/repos/fjahr/bitcoin/issues%7B/number%7D",
+        "keys_url": "https://api.github.com/repos/fjahr/bitcoin/keys%7B/key_id%7D",
+        "labels_url": "https://api.github.com/repos/fjahr/bitcoin/labels%7B/name%7D",
+        "languages_url": "https://api.github.com/repos/fjahr/bitcoin/languages",
+        "merges_url": "https://api.github.com/repos/fjahr/bitcoin/merges",
+        "milestones_url": "https://api.github.com/repos/fjahr/bitcoin/milestones%7B/number%7D",
+        "notifications_url": "https://api.github.com/repos/fjahr/bitcoin/notifications%7B?since,all,participating}",
+        "pulls_url": "https://api.github.com/repos/fjahr/bitcoin/pulls%7B/number%7D",
+        "releases_url": "https://api.github.com/repos/fjahr/bitcoin/releases%7B/id%7D",
+        "ssh_url": "git@github.com:fjahr/bitcoin.git",
+        "stargazers_url": "https://api.github.com/repos/fjahr/bitcoin/stargazers",
+        "statuses_url": "https://api.github.com/repos/fjahr/bitcoin/statuses/%7Bsha%7D",
+        "subscribers_url": "https://api.github.com/repos/fjahr/bitcoin/subscribers",
+        "subscription_url": "https://api.github.com/repos/fjahr/bitcoin/subscription",
+        "tags_url": "https://api.github.com/repos/fjahr/bitcoin/tags",
+        "teams_url": "https://api.github.com/repos/fjahr/bitcoin/teams",
+        "trees_url": "https://api.github.com/repos/fjahr/bitcoin/git/trees%7B/sha%7D",
+        "clone_url": "https://github.com/fjahr/bitcoin.git",
+        "hooks_url": "https://api.github.com/repos/fjahr/bitcoin/hooks",
+        "svn_url": "https://github.com/fjahr/bitcoin",
+        "homepage": "https://bitcoincore.org/en/download",
+        "language": "C++",
+        "forks_count": 0,
+        "stargazers_count": 4,
+        "watchers_count": 4,
+        "size": 317162,
+        "default_branch": "master",
+        "open_issues_count": 3,
+        "is_template": false,
+        "topics": [],
+        "has_issues": false,
+        "has_projects": true,
+        "has_wiki": false,
+        "has_pages": false,
+        "has_downloads": false,
+        "archived": false,
+        "disabled": false,
+        "visibility": "public",
+        "pushed_at": "2026-12-03T15:31:54Z",
+        "created_at": "2019-07-10T18:11:06Z",
+        "updated_at": "2026-11-19T12:44:29Z",
+        "allow_forking": true,
+        "license": {
+          "key": "mit",
+          "name": "MIT License",
+          "node_id": "MDc6TGljZW5zZTEz",
+          "spdx_id": "MIT",
+          "url": "https://api.github.com/licenses/mit",
+          "html_url": null,
+          "description": null,
+          "implementation": null,
+          "permissions": null,
+          "conditions": null,
+          "limitations": null,
+          "body": null,
+          "featured": null
+        }
+      }
+    },
+    "base": {
+      "label": "bitcoin:master",
+      "ref": "master",
+      "sha": "2f3f6397bb92beccaccce16742f0574d1617fb3e",
+      "user": {
+        "login": "bitcoin",
+        "id": 528860,
+        "node_id": "MDEyOk9yZ2FuaXphdGlvbjUyODg2MA==",
+        "avatar_url": "https://avatars.githubusercontent.com/u/528860?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/bitcoin",
+        "html_url": "https://github.com/bitcoin",
+        "followers_url": "https://api.github.com/users/bitcoin/followers",
+        "following_url": "https://api.github.com/users/bitcoin/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/bitcoin/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/bitcoin/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/bitcoin/subscriptions",
+        "organizations_url": "https://api.github.com/users/bitcoin/orgs",
+        "repos_url": "https://api.github.com/users/bitcoin/repos",
+        "events_url": "https://api.github.com/users/bitcoin/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/bitcoin/received_events",
+        "type": "Organization",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "repo": {
+        "id": 1181927,
+        "node_id": "MDEwOlJlcG9zaXRvcnkxMTgxOTI3",
+        "name": "bitcoin",
+        "full_name": "bitcoin/bitcoin",
+        "owner": {
+          "login": "bitcoin",
+          "id": 528860,
+          "node_id": "MDEyOk9yZ2FuaXphdGlvbjUyODg2MA==",
+          "avatar_url": "https://avatars.githubusercontent.com/u/528860?v=4",
+          "gravatar_id": "",
+          "url": "https://api.github.com/users/bitcoin",
+          "html_url": "https://github.com/bitcoin",
+          "followers_url": "https://api.github.com/users/bitcoin/followers",
+          "following_url": "https://api.github.com/users/bitcoin/following%7B/other_user%7D",
+          "gists_url": "https://api.github.com/users/bitcoin/gists%7B/gist_id%7D",
+          "starred_url": "https://api.github.com/users/bitcoin/starred%7B/owner%7D%7B/repo%7D",
+          "subscriptions_url": "https://api.github.com/users/bitcoin/subscriptions",
+          "organizations_url": "https://api.github.com/users/bitcoin/orgs",
+          "repos_url": "https://api.github.com/users/bitcoin/repos",
+          "events_url": "https://api.github.com/users/bitcoin/events%7B/privacy%7D",
+          "received_events_url": "https://api.github.com/users/bitcoin/received_events",
+          "type": "Organization",
+          "site_admin": false,
+          "name": null,
+          "patch_url": null
+        },
+        "private": false,
+        "html_url": "https://github.com/bitcoin/bitcoin",
+        "description": "Bitcoin Core integration/staging tree",
+        "fork": false,
+        "url": "https://api.github.com/repos/bitcoin/bitcoin",
+        "archive_url": "https://api.github.com/repos/bitcoin/bitcoin/%7Barchive_format%7D%7B/ref%7D",
+        "assignees_url": "https://api.github.com/repos/bitcoin/bitcoin/assignees%7B/user%7D",
+        "blobs_url": "https://api.github.com/repos/bitcoin/bitcoin/git/blobs%7B/sha%7D",
+        "branches_url": "https://api.github.com/repos/bitcoin/bitcoin/branches%7B/branch%7D",
+        "collaborators_url": "https://api.github.com/repos/bitcoin/bitcoin/collaborators%7B/collaborator%7D",
+        "comments_url": "https://api.github.com/repos/bitcoin/bitcoin/comments%7B/number%7D",
+        "commits_url": "https://api.github.com/repos/bitcoin/bitcoin/commits%7B/sha%7D",
+        "compare_url": "https://api.github.com/repos/bitcoin/bitcoin/compare/%7Bbase%7D...%7Bhead%7D",
+        "contents_url": "https://api.github.com/repos/bitcoin/bitcoin/contents/%7B+path%7D",
+        "contributors_url": "https://api.github.com/repos/bitcoin/bitcoin/contributors",
+        "deployments_url": "https://api.github.com/repos/bitcoin/bitcoin/deployments",
+        "downloads_url": "https://api.github.com/repos/bitcoin/bitcoin/downloads",
+        "events_url": "https://api.github.com/repos/bitcoin/bitcoin/events",
+        "forks_url": "https://api.github.com/repos/bitcoin/bitcoin/forks",
+        "git_commits_url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits%7B/sha%7D",
+        "git_refs_url": "https://api.github.com/repos/bitcoin/bitcoin/git/refs%7B/sha%7D",
+        "git_tags_url": "https://api.github.com/repos/bitcoin/bitcoin/git/tags%7B/sha%7D",
+        "git_url": "git://github.com/bitcoin/bitcoin.git",
+        "issue_comment_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/comments%7B/number%7D",
+        "issue_events_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events%7B/number%7D",
+        "issues_url": "https://api.github.com/repos/bitcoin/bitcoin/issues%7B/number%7D",
+        "keys_url": "https://api.github.com/repos/bitcoin/bitcoin/keys%7B/key_id%7D",
+        "labels_url": "https://api.github.com/repos/bitcoin/bitcoin/labels%7B/name%7D",
+        "languages_url": "https://api.github.com/repos/bitcoin/bitcoin/languages",
+        "merges_url": "https://api.github.com/repos/bitcoin/bitcoin/merges",
+        "milestones_url": "https://api.github.com/repos/bitcoin/bitcoin/milestones%7B/number%7D",
+        "notifications_url": "https://api.github.com/repos/bitcoin/bitcoin/notifications%7B?since,all,participating}",
+        "pulls_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls%7B/number%7D",
+        "releases_url": "https://api.github.com/repos/bitcoin/bitcoin/releases%7B/id%7D",
+        "ssh_url": "git@github.com:bitcoin/bitcoin.git",
+        "stargazers_url": "https://api.github.com/repos/bitcoin/bitcoin/stargazers",
+        "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/%7Bsha%7D",
+        "subscribers_url": "https://api.github.com/repos/bitcoin/bitcoin/subscribers",
+        "subscription_url": "https://api.github.com/repos/bitcoin/bitcoin/subscription",
+        "tags_url": "https://api.github.com/repos/bitcoin/bitcoin/tags",
+        "teams_url": "https://api.github.com/repos/bitcoin/bitcoin/teams",
+        "trees_url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees%7B/sha%7D",
+        "clone_url": "https://github.com/bitcoin/bitcoin.git",
+        "hooks_url": "https://api.github.com/repos/bitcoin/bitcoin/hooks",
+        "svn_url": "https://github.com/bitcoin/bitcoin",
+        "homepage": "https://bitcoincore.org/en/download",
+        "language": "C++",
+        "forks_count": 39461,
+        "stargazers_count": 90832,
+        "watchers_count": 90832,
+        "size": 334249,
+        "default_branch": "master",
+        "open_issues_count": 875,
+        "is_template": false,
+        "topics": [
+          "bitcoin",
+          "c-plus-plus",
+          "cryptocurrency",
+          "cryptography",
+          "p2p"
+        ],
+        "has_issues": true,
+        "has_projects": true,
+        "has_wiki": false,
+        "has_pages": false,
+        "has_downloads": false,
+        "archived": false,
+        "disabled": false,
+        "visibility": "public",
+        "pushed_at": "2026-12-03T15:58:27Z",
+        "created_at": "2010-12-19T15:16:43Z",
+        "updated_at": "2026-12-03T15:46:12Z",
+        "allow_forking": true,
+        "license": {
+          "key": "mit",
+          "name": "MIT License",
+          "node_id": "MDc6TGljZW5zZTEz",
+          "spdx_id": "MIT",
+          "url": "https://api.github.com/licenses/mit",
+          "html_url": null,
+          "description": null,
+          "implementation": null,
+          "permissions": null,
+          "conditions": null,
+          "limitations": null,
+          "body": null,
+          "featured": null
+        }
+      }
+    },
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/bitcoin/bitcoin/pulls/37094"
+      }
+    },
+    "author_association": "CONTRIBUTOR",
+    "draft": false,
+    "additions": 1167,
+    "deletions": 1656,
+    "changed_files": 48,
+    "commits": 10,
+    "review_comments": 0,
+    "comments": 1
+  },
+  "events": [
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDU1ZjZlNzM5YzFlOGM5M2NiODM4NjNjNGFlYTE0OTU1YjgyZmU0NTY",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/55f6e739c1e8c93cb83863c4aea14955b82fe456",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/55f6e739c1e8c93cb83863c4aea14955b82fe456",
+      "tree": {
+        "sha": "dbf403bbd257979fbffebca58b8eaa70601bbe72",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/dbf403bbd257979fbffebca58b8eaa70601bbe72"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree dbf403bbd257979fbffebca58b8eaa70601bbe72\nparent 8bb33f349e6d9c3bbcd8cd108cecf67048d907a2\nauthor Fabian Jahr <fjahr@protonmail.com> 1792026082 +0900\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796299932 +0100\n\nrefactor: add ChainstateManager::AssumedValidBase() and use it in net_processing\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxFcnBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mylHQD9F3g13l4f3IZw8jc9ZBLx\n7zFN5mn1ImUntfgCd+92EEkBALZXs2KXRLmjezuV2QNcR+4n3oWhzDa57Nr1tRO1\nK0EA\n=q8A7\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8bb33f349e6d9c3bbcd8cd108cecf67048d907a2",
+          "sha": "8bb33f349e6d9c3bbcd8cd108cecf67048d907a2",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/8bb33f349e6d9c3bbcd8cd108cecf67048d907a2"
+        }
+      ],
+      "message": "refactor: add ChainstateManager::AssumedValidBase() and use it in net_processing",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T12:12:12Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-10-15T01:01:22Z"
+      },
+      "sha": "55f6e739c1e8c93cb83863c4aea14955b82fe456"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDQzOGE0NDM3ZDA1OGQzZjkwNjQ4ODFkYWRlM2QzNzEyMGRlNDI1Y2M",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/438a4437d058d3f9064881dade3d37120de425cc",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/438a4437d058d3f9064881dade3d37120de425cc",
+      "tree": {
+        "sha": "19dc04b6f99df264a16bc34defc5ef6e9beac583",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/19dc04b6f99df264a16bc34defc5ef6e9beac583"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree 19dc04b6f99df264a16bc34defc5ef6e9beac583\nparent 55f6e739c1e8c93cb83863c4aea14955b82fe456\nauthor Fabian Jahr <fjahr@protonmail.com> 1792026286 +0900\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796299933 +0100\n\ninterfaces: stop reporting an assumed-valid chain once the snapshot is validated\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxFcnRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mzRRAD9FqzecOJv8ltiMQqg0z4s\nQZB8NQH9ApTRjgBndqLsLjoBAOqAaJVDIAPYv62monXTsMLoqBRPKtSkJ81FvCX8\nyI0F\n=+f9y\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/55f6e739c1e8c93cb83863c4aea14955b82fe456",
+          "sha": "55f6e739c1e8c93cb83863c4aea14955b82fe456",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/55f6e739c1e8c93cb83863c4aea14955b82fe456"
+        }
+      ],
+      "message": "interfaces: stop reporting an assumed-valid chain once the snapshot is validated",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T12:12:13Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-10-15T01:04:46Z"
+      },
+      "sha": "438a4437d058d3f9064881dade3d37120de425cc"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDAyOTUwYzEyNTExNTA3MTE0NDYxYTc0NTdhZWEwMDJlZDYyYjAyYWM",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/02950c12511507114461a7457aea002ed62b02ac",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/02950c12511507114461a7457aea002ed62b02ac",
+      "tree": {
+        "sha": "4551e8320a6f9817dd7aeae075407c515bb5f448",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/4551e8320a6f9817dd7aeae075407c515bb5f448"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree 4551e8320a6f9817dd7aeae075407c515bb5f448\nparent 438a4437d058d3f9064881dade3d37120de425cc\nauthor Fabian Jahr <fjahr@protonmail.com> 1792028707 +0900\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796299933 +0100\n\nblockstorage: allow prune locks to protect a bounded height range\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxFcnRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0myJvgEAy/kR2E0CUjv5CU3p6vpT\nBih4a2X6K8s/cCsMOviNcAYA/jRS3EBoZtdjignVjYSjkOnsukVm9oyzHO3lo1K+\nZKMP\n=m8Zi\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/438a4437d058d3f9064881dade3d37120de425cc",
+          "sha": "438a4437d058d3f9064881dade3d37120de425cc",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/438a4437d058d3f9064881dade3d37120de425cc"
+        }
+      ],
+      "message": "blockstorage: allow prune locks to protect a bounded height range",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T12:12:13Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-10-15T01:45:07Z"
+      },
+      "sha": "02950c12511507114461a7457aea002ed62b02ac"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGY4NzdkOWQxZDNlOTU3ZTg3NjllODNmZWM3Njk1ZTdjMDFkZTU2YTk",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/f877d9d1d3e957e8769e83fec7695e7c01de56a9",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/f877d9d1d3e957e8769e83fec7695e7c01de56a9",
+      "tree": {
+        "sha": "a87b6da8cd91bfe71aadfbc1fa834f54b3e85b34",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/a87b6da8cd91bfe71aadfbc1fa834f54b3e85b34"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree a87b6da8cd91bfe71aadfbc1fa834f54b3e85b34\nparent 02950c12511507114461a7457aea002ed62b02ac\nauthor Fabian Jahr <fjahr@protonmail.com> 1792029061 +0900\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796299933 +0100\n\nrefactor: make ReplayBlocks callable for any coins database\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxFcnRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mw9tQD/ToKkfjgtmF4Vkhii7m1C\n7kPHxFuLKGBNMLAeQkmVIDABAIONrHVFWwzemEGABMccRYwkMf8SdgeoKBFmY4zn\ny2YK\n=go9M\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/02950c12511507114461a7457aea002ed62b02ac",
+          "sha": "02950c12511507114461a7457aea002ed62b02ac",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/02950c12511507114461a7457aea002ed62b02ac"
+        }
+      ],
+      "message": "refactor: make ReplayBlocks callable for any coins database",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T12:12:13Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-10-15T01:51:01Z"
+      },
+      "sha": "f877d9d1d3e957e8769e83fec7695e7c01de56a9"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGQ2MWQwZWE3OWIwNGI3YThlN2FiYmZmM2ZmYTI3ZGRjNDhiN2MzMzA",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330",
+      "tree": {
+        "sha": "4048361e8a6f8c884b895b7ebb878e69e333ec87",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/4048361e8a6f8c884b895b7ebb878e69e333ec87"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree 4048361e8a6f8c884b895b7ebb878e69e333ec87\nparent f877d9d1d3e957e8769e83fec7695e7c01de56a9\nauthor Fabian Jahr <fjahr@protonmail.com> 1796131008 +0100\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796299933 +0100\n\nvalidation: stop reopening the coins database to resize its cache\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxFcnRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mxAewEAvOYfPzMXcvPLeTuPBxFi\n2yEQMzjjawrH262KtK7DfEoA/0V28kktlpebJFjGhPJ9rgdvjrBSf1uD0PPGpRkb\nOGUI\n=NMNE\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/f877d9d1d3e957e8769e83fec7695e7c01de56a9",
+          "sha": "f877d9d1d3e957e8769e83fec7695e7c01de56a9",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/f877d9d1d3e957e8769e83fec7695e7c01de56a9"
+        }
+      ],
+      "message": "validation: stop reopening the coins database to resize its cache",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T12:12:13Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-01T13:16:48Z"
+      },
+      "sha": "d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGNjYjIwMjJhN2MzMzlhZGNhYmNkNDg0MzJiZDA4MWUxODRjYzJkMjQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ccb2022a7c339adcabcd48432bd081e184cc2d24",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/ccb2022a7c339adcabcd48432bd081e184cc2d24",
+      "tree": {
+        "sha": "df78a4fd19ff36b1812e3c02f6e5222e0a061acc",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/df78a4fd19ff36b1812e3c02f6e5222e0a061acc"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree df78a4fd19ff36b1812e3c02f6e5222e0a061acc\nparent d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330\nauthor Fabian Jahr <fjahr@protonmail.com> 1795638996 +0100\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796310856 +0100\n\nvalidation: validate snapshots outside of validation with a single chainstate\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxGHSBsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mwsWAD/T1vDut5L0ZQAgadwXNXw\nr6u8HwQnPGWLzHi6q4Nf5iMBAOZ1wCEUBMSSTTO8cOFeNTPSYFLWpWd5kiQzozwB\nzwQG\n=XCHA\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330",
+          "sha": "d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/d61d0ea79b04b7a8e7abbff3ffa27ddc48b7c330"
+        }
+      ],
+      "message": "validation: validate snapshots outside of validation with a single chainstate",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T15:14:16Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-11-25T20:36:36Z"
+      },
+      "sha": "ccb2022a7c339adcabcd48432bd081e184cc2d24"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDM0ODRiMjgwODQ2MTQ4NWRiYWVjNDA2N2VkZjZiYjI1N2Q4ZDQ4MjA",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/3484b2808461485dbaec4067edf6bb257d8d4820",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/3484b2808461485dbaec4067edf6bb257d8d4820",
+      "tree": {
+        "sha": "d8d98a8dd5b5f913eaf9991d2a6ee245336f1e34",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/d8d98a8dd5b5f913eaf9991d2a6ee245336f1e34"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree d8d98a8dd5b5f913eaf9991d2a6ee245336f1e34\nparent ccb2022a7c339adcabcd48432bd081e184cc2d24\nauthor Fabian Jahr <fjahr@protonmail.com> 1795639434 +0100\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796310857 +0100\n\nvalidation: remove code that handles more than one chainstate\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxGHSRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mwlrwD/d97INcfeU0DuC6666ohy\n9icBJoW4eZKYRunvvlSBrWQBAOLsHYUJ7LjITIvx80xVh+J0CkszRMep+KfrYU2b\nCbwM\n=mNPH\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ccb2022a7c339adcabcd48432bd081e184cc2d24",
+          "sha": "ccb2022a7c339adcabcd48432bd081e184cc2d24",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/ccb2022a7c339adcabcd48432bd081e184cc2d24"
+        }
+      ],
+      "message": "validation: remove code that handles more than one chainstate",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T15:14:17Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-11-25T20:43:54Z"
+      },
+      "sha": "3484b2808461485dbaec4067edf6bb257d8d4820"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDA2NWNjMTYyMTViNjcwNzk3ZjUyMDM5MDRhNGQ5YTJkZmM5NzY2Nzc",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/065cc16215b670797f5203904a4d9a2dfc976677",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/065cc16215b670797f5203904a4d9a2dfc976677",
+      "tree": {
+        "sha": "d02457887f461cb78987488d885f206148666054",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/d02457887f461cb78987488d885f206148666054"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree d02457887f461cb78987488d885f206148666054\nparent 3484b2808461485dbaec4067edf6bb257d8d4820\nauthor Fabian Jahr <fjahr@protonmail.com> 1792033091 +0900\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796310857 +0100\n\nvalidationinterface: remove ChainstateRole from notifications\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxGHSRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mxVXAD8CdEWlrvi+DRiZWvCyJTn\nzwWdamTjuEUYLR+0JAu4IVYBAN7bR1mEyuCunxptEMhO4UGY3YJXZKzeF1HoZ4vM\nlCEP\n=t2ui\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/3484b2808461485dbaec4067edf6bb257d8d4820",
+          "sha": "3484b2808461485dbaec4067edf6bb257d8d4820",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/3484b2808461485dbaec4067edf6bb257d8d4820"
+        }
+      ],
+      "message": "validationinterface: remove ChainstateRole from notifications",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T15:14:17Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-10-15T02:58:11Z"
+      },
+      "sha": "065cc16215b670797f5203904a4d9a2dfc976677"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDQwZmMzMGEyY2ZiM2M0OTM5MmVmMjQwY2QyZTc0YmZjZTU1ZjM5OWU",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/40fc30a2cfb3c49392ef240cd2e74bfce55f399e",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/40fc30a2cfb3c49392ef240cd2e74bfce55f399e",
+      "tree": {
+        "sha": "695e489273de027dfef4cb51dcbccbe14bd13d5e",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/695e489273de027dfef4cb51dcbccbe14bd13d5e"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree 695e489273de027dfef4cb51dcbccbe14bd13d5e\nparent 065cc16215b670797f5203904a4d9a2dfc976677\nauthor Fabian Jahr <fjahr@protonmail.com> 1796163739 +0100\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796310857 +0100\n\nvalidation: move the snapshot hash check into HistoricalReplayVerifier\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxGHSRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mz5zQD/YP4afM7yj4RMpnQwFBsU\nUdkpB3sAPULsJPnB+D2LSWwBAKzcYpELl8buOPxZG8mCdl24ZyZ5nO698rTZVXEC\n19UF\n=BUu/\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/065cc16215b670797f5203904a4d9a2dfc976677",
+          "sha": "065cc16215b670797f5203904a4d9a2dfc976677",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/065cc16215b670797f5203904a4d9a2dfc976677"
+        }
+      ],
+      "message": "validation: move the snapshot hash check into HistoricalReplayVerifier",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T15:14:17Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-01T22:22:19Z"
+      },
+      "sha": "40fc30a2cfb3c49392ef240cd2e74bfce55f399e"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDI5ZWQzMDE1ZjhkYzQyYmFmZTZmZWMxY2NkOTc2MmM3MjEwOWFmNmI",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/29ed3015f8dc42bafe6fec1ccd9762c72109af6b",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/29ed3015f8dc42bafe6fec1ccd9762c72109af6b",
+      "tree": {
+        "sha": "0188a0b5f91729ba5dd8ca1bd8775dc4151d26cd",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/0188a0b5f91729ba5dd8ca1bd8775dc4151d26cd"
+      },
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "payload": "tree 0188a0b5f91729ba5dd8ca1bd8775dc4151d26cd\nparent 40fc30a2cfb3c49392ef240cd2e74bfce55f399e\nauthor Fabian Jahr <fjahr@protonmail.com> 1795639968 +0100\ncommitter Fabian Jahr <fjahr@protonmail.com> 1796310857 +0100\n\ndoc: describe assumeutxo validation outside of validation\n",
+        "signature": "-----BEGIN PGP SIGNATURE-----\nComment: GPGTools - https://gpgtools.org\n\niJEEABYKADkWIQTFUcepXIa22ULFLs8UX1meznDSbAUCaxGHSRsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQFF9Zns5w0mzKZAD9Em42eSyf3+xCcrOK7vNC\nEmJG/T5dlPZ1nchmO4UiZ9kA/17MTV9Wrl2q/PDWfFSI5NZlH1XVVnWRuJ58QcEQ\nFO8M\n=rJzT\n-----END PGP SIGNATURE-----"
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/40fc30a2cfb3c49392ef240cd2e74bfce55f399e",
+          "sha": "40fc30a2cfb3c49392ef240cd2e74bfce55f399e",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/40fc30a2cfb3c49392ef240cd2e74bfce55f399e"
+        }
+      ],
+      "message": "doc: describe assumeutxo validation outside of validation",
+      "committer": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-12-03T15:14:17Z"
+      },
+      "author": {
+        "name": "Fabian Jahr",
+        "email": "fjahr@protonmail.com",
+        "date": "2026-11-25T20:52:48Z"
+      },
+      "sha": "29ed3015f8dc42bafe6fec1ccd9762c72109af6b"
+    },
+    {
+      "event": "labeled",
+      "id": 38108557693,
+      "node_id": "LE_lADOABII588AAAABk67KTc8AAAAI33JxfQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/38108557693",
+      "actor": {
+        "login": "DrahtBot",
+        "id": 39886733,
+        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
+        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/DrahtBot",
+        "html_url": "https://github.com/DrahtBot",
+        "followers_url": "https://api.github.com/users/DrahtBot/followers",
+        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
+        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
+        "repos_url": "https://api.github.com/users/DrahtBot/repos",
+        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-03T15:58:59Z",
+      "label": {
+        "name": "Validation",
+        "color": "6060aa"
+      }
+    },
+    {
+      "event": "commented",
+      "id": 7384062048,
+      "node_id": "IC_kwDOABII588AAAABuB_YYA",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/comments/7384062048",
+      "actor": {
+        "login": "DrahtBot",
+        "id": 39886733,
+        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
+        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/DrahtBot",
+        "html_url": "https://github.com/DrahtBot",
+        "followers_url": "https://api.github.com/users/DrahtBot/followers",
+        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
+        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
+        "repos_url": "https://api.github.com/users/DrahtBot/repos",
+        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-03T15:59:07Z",
+      "updated_at": "2026-12-03T15:59:36Z",
+      "author_association": "CONTRIBUTOR",
+      "body": "<!--e57a25ab6845829454e8d69fc972939a-->\n\nThe following sections might be updated with supplementary metadata relevant to reviewers and maintainers.\n\n<!--006a51241073e994b41acfe9ec718e94-->\n### External sites\n\n* Code coverage & benchmarks: https://corecheck.dev/bitcoin/bitcoin/pulls/37094\n* Ralph review <img src=https://review.fish.foo/assets/bitcoin/bitcoin/37094.png alt=\"Ralph review status\"> https://git.fish.foo/bitcoin/bitcoin/pulls/37094#author-ralph\n<!--021abf342d371248e50ceaed478a90ca-->\n### Reviews\nSee [the guideline](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md#code-review) and [AI policy](https://github.com/bitcoin/bitcoin/blob/master/doc/AI_POLICY.md) for information on the review process.\nA summary of reviews will appear here.\n<!--5faf32d7da4f0f540f40219e4f7537a3-->\n### LLM Linter (✨ experimental)\n\n\n\nPossible typos and grammar issues:\n\n- `src/node/historical_verify.cpp`: `As below a chain tip` → `As with the chain tip` [the original phrasing is unclear]\n\n\n\n\nPossible places where named args for integral literals may be used (e.g. `func(x, /*named_arg=*/0)` in C++, and `func(x, named_arg=0)` in Python):\n\n- `src/rpc/blockchain.cpp`: `chainman.ActivateSnapshot(afile, metadata, false)`\n\n\n\n<sup>2026-12-03 15:59:34</sup>\n",
+      "user": {
+        "login": "DrahtBot",
+        "id": 39886733,
+        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
+        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/DrahtBot",
+        "html_url": "https://github.com/DrahtBot",
+        "followers_url": "https://api.github.com/users/DrahtBot/followers",
+        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
+        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
+        "repos_url": "https://api.github.com/users/DrahtBot/repos",
+        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "html_url": "https://github.com/bitcoin/bitcoin/pull/37094#issuecomment-7384062048",
+      "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37094"
+    }
+  ],
+  "comments": []
+}
