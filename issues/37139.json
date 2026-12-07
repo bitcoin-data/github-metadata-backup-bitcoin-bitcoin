@@ -1,0 +1,93 @@
+{
+  "type": "issue",
+  "issue": {
+    "id": 6845857251,
+    "node_id": "I_kwDOABII588AAAABmAt94w",
+    "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37139",
+    "repository_url": "https://api.github.com/repos/bitcoin/bitcoin",
+    "labels_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37139/labels%7B/name%7D",
+    "comments_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37139/comments",
+    "events_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37139/events",
+    "html_url": "https://github.com/bitcoin/bitcoin/issues/37139",
+    "number": 37139,
+    "state": "open",
+    "state_reason": null,
+    "title": "wallet: rescan racing a reorg can abort bitcoind (CWalletTx::Update assert) or report a tx confirmed in a stale block",
+    "body": "### Is there an existing issue for this?\n\n- [x] I have searched the existing issues\n\n### Current behaviour\n\n(Reported privately to security@ first; I was asked to open it here.)\n\nI hit this while testing reorg handling in an application that calls `importdescriptors` during its wallet syncs: when a 2-block reorg landed during one of those rescans, bitcoind aborted 6 out of 6 times (28.1 and 32.1). I then reproduced it with plain RPCs (steps below).\n\nA rescan that releases `cs_wallet` while it reads blocks (`rescanblockchain`, and `importdescriptors` through `ScanFromTime`) checks that a block is still active **before** reading it, then takes `cs_wallet` and syncs the block's transactions as `TxStateConfirmed` without checking again. If a reorg's `blockDisconnected`/`blockConnected` notifications are handled in that gap, the rescan writes the old block's state over the new one:\n\n1. If the wallet already has the tx confirmed in the replacement block, the `CWalletTx::Update` assertion fails and **bitcoind aborts** (`src/wallet/transaction.cpp:76-77`; `AddToWallet` in older releases).\n2. If the replacement chain conflicts the tx, the overwrite succeeds and the wallet **reports the tx as confirmed in a block that's no longer in the active chain**. Until the wallet is reloaded, the node restarts or another rescan runs, its nonexistent outputs count in the trusted balance, show in `listunspent`, and get picked by `send`'s coin selection (the node rejects those spends with `missing-inputs`). After a reload or restart the tx shows 0 confirmations rather than conflicted; a later rescan corrects it.\n\nThe check moved outside the lock in #19425 (first release v22.0); #25957 moved it before the block read, which widens the window from v25.0. The #31629 review noted that the non-locking callers race with block notifications and left it for a follow-up. Wallet loading (`AttachChain`) holds `cs_wallet` throughout and isn't affected.\n\n**Possible fix** ([master patch](https://gist.github.com/x15sr71/715563026f466deee8729e1dcdf4b34e#file-fix_candidate_b-diff), [4-line backport for 30.x-32.x](https://gist.github.com/x15sr71/715563026f466deee8729e1dcdf4b34e#file-diff_v321-fix-diff)): under `cs_wallet`, right before syncing a block, check that it's an ancestor of the wallet's last processed block (`findAncestorByHash(GetLastBlockHash(), block_hash)`), and stop with `ScanResult::FAILURE` if not, the same as the existing \"no longer active\" branch. It only applies to the two scans that release the lock; wallet loading (`AttachChain`) is left as is, because applying the check there made `loadwallet` fail on a reorg during load. On master this gave 0 aborts and 0 wrong states in every variant listed under the steps to reproduce, and the wallet unit tests and `wallet_*` functional tests pass unchanged. The same hunk applies to v30.4, v31.2 and v32.1.\n\n#34400 has a commit (\"wallet/scan: check block is active under cs_wallet before syncing\") that closes the same window on master with an `inActiveChain` check. It's part of a larger feature PR, and its check also runs during wallet loading, where my first version made `loadwallet` fail on a reorg (I haven't tested #34400's check there). Would you prefer a standalone fix (plus backports), or to rely on #34400 for master and backport separately? I'm happy to open the PR either way, including a regression test if a test-only sync point in the scanner is acceptable to make the race deterministic.\n\n### Expected behaviour\n\nIf the block was disconnected while it was being read, the rescan should stop like the existing \"block no longer active\" path, without aborting the node or leaving a stale confirmed state.\n\n### Steps to reproduce\n\nScript: [race2.py](https://gist.github.com/x15sr71/715563026f466deee8729e1dcdf4b34e#file-race2-py). It runs two regtest nodes: it mines wallet txs in block A, builds a heavier rival branch where B replaces A, starts a rescan, and reconnects the rival during the rescan. After each round it checks every tx's wallet state against the active chain.\n\n**Randomized, unmodified release binaries** (timing-dependent):\n```\npython3 race2.py /path/to/bitcoind 400\n```\n- macOS arm64, 30.4 + 31.2 + 32.1 running at the same time: aborted at rounds 67, 254 and 46.\n- Three copies of 32.1 at the same time: two aborted in round 0, one ran 400 rounds clean.\n- Linux aarch64, nearly idle: 32.1 alone aborted at round 118 (a rerun went 400 clean); two copies aborted at rounds 246 and 138.\n- One copy of 32.1 alone on an idle Mac went 400 rounds clean. A control without the rescan: 0/300.\n\n**Deterministic** with a test-only sleep between the block read and `cs_wallet` ([instrumentation diff](https://gist.github.com/x15sr71/715563026f466deee8729e1dcdf4b34e#file-m69_instr-diff); no logic change):\n```\npython3 race2.py /path/to/instrumented/bitcoind 6 --det --state [--doublespend | --fast | --importdescriptors | --drop --stopheight]\n```\nOn master 69ea67ffe8:\n\n| variant | result |\n|---|---|\n| default, `--fast`, `--importdescriptors` | abort in round 0 |\n| `--doublespend` | 9 txs reported confirmed in a block not in the active chain |\n| `--importdescriptors --doublespend` | 14 such txs |\n| `--drop --stopheight` | 2 such txs, then an abort when the tx is mined again |\n\n### Relevant log output\n\n```\nbitcoind: ../../../src/wallet/transaction.cpp:76: bool wallet::CWalletTx::Update(CTransactionRef, const wallet::TxState&, wallet::WalletBatch&, bool): Assertion `TxStateSerializedIndex(m_state) == TxStateSerializedIndex(new_state)' failed.\n```\nBacktrace (master Debug, gdb), on the RPC worker running `rescanblockchain`:\n```\nwallet::CWalletTx::Update\nwallet::CWallet::AddToWallet\nwallet::CWallet::AddToWalletIfInvolvingMe\nwallet::CWallet::SyncTransaction\nwallet::ChainScanner::ScanBlock\nwallet::ChainScanner::Scan\nrescanblockchain RPC handler\n```\n\n### How did you obtain Bitcoin Core\n\nPre-built binaries\n\n### What version of Bitcoin Core are you using?\n\nv32.1.0, v31.2.0, v30.4.0, v28.1.0 (official binaries) and master@69ea67ffe8 (built from source)\n\n### Operating system and version\n\nmacOS 27.0.1 (arm64), Ubuntu 24.04.4 LTS (aarch64)\n\n### Machine specifications\n\nApple M4 Pro (12 cores, 24 GB RAM, macOS 27.0.1), and a Linux aarch64 VM (2 vCPUs, 11 GB RAM, Ubuntu 24.04.4 LTS).",
+    "user": {
+      "login": "x15sr71",
+      "id": 171785739,
+      "node_id": "U_kgDOCj0-Cw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/171785739?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/x15sr71",
+      "html_url": "https://github.com/x15sr71",
+      "followers_url": "https://api.github.com/users/x15sr71/followers",
+      "following_url": "https://api.github.com/users/x15sr71/following%7B/other_user%7D",
+      "gists_url": "https://api.github.com/users/x15sr71/gists%7B/gist_id%7D",
+      "starred_url": "https://api.github.com/users/x15sr71/starred%7B/owner%7D%7B/repo%7D",
+      "subscriptions_url": "https://api.github.com/users/x15sr71/subscriptions",
+      "organizations_url": "https://api.github.com/users/x15sr71/orgs",
+      "repos_url": "https://api.github.com/users/x15sr71/repos",
+      "events_url": "https://api.github.com/users/x15sr71/events%7B/privacy%7D",
+      "received_events_url": "https://api.github.com/users/x15sr71/received_events",
+      "type": "User",
+      "site_admin": false,
+      "name": null,
+      "patch_url": null
+    },
+    "labels": [
+      {
+        "id": 149424,
+        "node_id": "MDU6TGFiZWwxNDk0MjQ=",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/labels/Wallet",
+        "name": "Wallet",
+        "color": "08a781",
+        "default": false
+      }
+    ],
+    "assignees": [],
+    "author_association": "NONE",
+    "locked": false,
+    "comments": 0,
+    "created_at": "2026-12-07T12:23:39Z",
+    "updated_at": "2026-12-07T12:38:08Z"
+  },
+  "events": [
+    {
+      "event": "labeled",
+      "id": 38484115069,
+      "node_id": "LE_lADOABII588AAAABmAt9488AAAAI9dT-fQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/38484115069",
+      "actor": {
+        "login": "maflcko",
+        "id": 6399679,
+        "node_id": "MDQ6VXNlcjYzOTk2Nzk=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/6399679?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/maflcko",
+        "html_url": "https://github.com/maflcko",
+        "followers_url": "https://api.github.com/users/maflcko/followers",
+        "following_url": "https://api.github.com/users/maflcko/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/maflcko/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/maflcko/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/maflcko/subscriptions",
+        "organizations_url": "https://api.github.com/users/maflcko/orgs",
+        "repos_url": "https://api.github.com/users/maflcko/repos",
+        "events_url": "https://api.github.com/users/maflcko/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/maflcko/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-07T12:38:08Z",
+      "label": {
+        "name": "Wallet",
+        "color": "08a781"
+      }
+    }
+  ]
+}
