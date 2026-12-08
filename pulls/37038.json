@@ -12,7 +12,7 @@
     "review_comments_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/37038/comments",
     "review_comment_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/comments%7B/number%7D",
     "comments_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37038/comments",
-    "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/de80543c01b597a49637901719d11c832797aa3d",
+    "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
     "number": 37038,
     "state": "open",
     "locked": false,
@@ -40,7 +40,7 @@
       "name": null,
       "patch_url": null
     },
-    "body": "This PR makes IBD (and `-reindex` and `-reindex-chainstate`) faster and less resource-intensive.\n\nWhen a coin in the cache (dbcache) is spent and was created since the last flush to the chainstate database (disk), it can be erased from memory immediately. But if the coin had been flushed, it must be marked as spent in memory and retained until the next cache synchronization with the database (a flush or sync event), so the unspent version of the coin can be erased from the database.\n\nSuch a spent coin still occupies a full `cacheCoins` map entry, about 128 bytes plus its share of the bucket array. During IBD, a large part of the cache holds spent coins. All that's needed to record a spent coin is its outpoint (the map key); the coin data isn't used.\n\nThis PR periodically moves spent coin entries out of the map into a sorted vector of `COutPoint`s (36 bytes each), with a small blocked bloom filter in front of it (2-4 bytes per entry). This cuts the memory per spent coin from about 140 bytes to about 40. The cache can hold more total coins between flushes, so there are fewer cache-full flushes, fewer cache misses, and fewer chainstate (LevelDB) reads and writes. More coins are created and spent within a single flush cycle, so they never reach the chainstate database at all.\n\nCompaction runs when the number of spent entries in the map reaches a threshold, about 1M for default dbcache, scaled with the cache size. The spents are sorted and merged into a new vector as they're removed from the map. As the cache continues to fill, when the number of spent coins in the map reaches 20% of the vector size, we run another compaction cycle. Each cycle adds to the vector but frees space from the map, for a net space gain. The 20% choice balances avoiding many uncompacted spents in the map versus the overhead of updating (adding to) the vector. It's a fixed percentage because we want the space savings to scale with the overhead of vector growing and sorting. A minor tweak is that if the growth would exceed the initial threshold, we limit it to the threshold (we don't want the number of spents in the map to ever exceed the threshold). During a single flush cycle, compaction may run about 10 times (3 to 18 in my runs).\n\nThe downside of compacting spents is that when a coin isn't found in the map, we must now check the compacted spents list before looking in the chainstate (disk) database. Checking the spents list has two parts. First, we check the bloom filter. If the filter returns false (not found), then we go directly to disk. This happens most of the time. If the filter returns true, it could be a false positive (measured rate 0.025%), so we must binary-search the vector. (If found there, it's treated the same as finding a spent coin in the map. If not found, we go to disk.) This filter check is fast since it accesses a single CPU cache line (much faster than binary search of a large vector).\n\nAt flush or sync, the vector is passed to `BatchWrite()` along with the cursor (used to iterate the map's dirty entries). `BatchWrite()` treats the vector's outpoints the same as spent coins in the map (they're erased from the chainstate).\n\nCompaction is enabled only for the main coins cache (`CoinsTip()`). The per-block cache, mempool views, and other `CCoinsViewCache` instances are unchanged. There's no new config option.\n\nWall-clock time reduction isn't the only or even necessarily the biggest benefit of this patch. It reduces disk writes, which reduces SSD wear. The lower disk I/O and CPU use reduce resource competition with other services running on the same system. It's just a more efficient use of memory, and thus I/O bandwidth and CPU.\n\nResults, mainnet `-reindex-chainstate`, dbcache=1000:\n\n| hardware | wall-clock improvement |\n|---|---|\n| Raspberry Pi 4, USB SSD (UAS off), to height 600k | −12.6% (54.6 h vs 62.4 h) |\n| Raspberry Pi 4, USB SSD (UAS), to height 600k | −14.7% (7.9 h vs 9.2 h) |\n| SATA HDD, to height 974k | −5.3% (8:14 vs 8:42) [^1] |\n| NVMe SSD, to height 974k | −2.1% (2:22 vs 2:25) |\n\nOn the NVMe SSD, CPU time is 8% lower and SMART-measured device writes are 15% lower (678 vs 798 GB). On the desktop runs, flushes drop by about 30%. LevelDB reads drop 11% on the NVMe SSD and 6% (UAS off) and 12% (UAS) on the Pi. The wall-clock advantage is largest on the Pi, where both I/O and CPU are limited, since each avoided read costs more there. Details are in [^2].\n\nCrash safety: the erases are still part of the same atomic batch write, so the on-disk invariant is unchanged. If a compacted coin is re-created (in a reorg), the map entry takes precedence, and `RemoveShadowedSpents()` removes the stale vector entry before each `BatchWrite()`. `feature_dbcrash.py` caught this case in an earlier version.\n\nConcurrency with #35295's prevout fetchers: the new lookup paths are read-only, and the vector and filter are only modified after `StopFetching()` has joined the workers.\n\nSummary of commits:\n\n1. `coins: track spent cache entries on a separate linked list` lets spent entries be gathered without scanning the map. No behavior change.\n2. `coins: add sorted outpoint vector to hold spent cache entries` is the core change: compaction, lookups, the `BatchWrite()` spents parameter, and `RemoveShadowedSpents()`. It's disabled by default.\n3. `test, fuzz: exercise spent-coin compaction aggressively`. The fuzz targets now read a compaction threshold from the input, so existing qa-assets seeds for these targets are interpreted differently.\n4. `validation: enable spent-coin compaction for the coins tip cache` sets the threshold from the dbcache size, and caps the large-cache flush trigger at 95% to leave room for a compaction.\n5. `coins: add a blocked bloom filter in front of compact-spents lookups` cuts the cost of a lookup for a coin that isn't in the map (avoids binary search).\n6. `validation: log estimated in-use coins cache memory in UpdateTip` is optional. With compaction, the `cache=` figure in the log steps up and then plateaus, because freed map nodes stay in the pool's free lists. This adds a `cache_used=` estimate alongside it.\n\n[^1]: Master was run twice (8:45 and 8:39, a 1.2% difference). The master time shown is the mean.\n[^2]: [full benchmark results](#issuecomment-7330016835)",
+    "body": "This PR makes IBD (and `-reindex` and `-reindex-chainstate`) faster and less resource-intensive.\n\nWhen a coin in the cache (dbcache) is spent and was created since the last flush to the chainstate database (disk), it can be erased from memory immediately. But if the coin had been flushed, it must be marked as spent in memory and retained until the next cache synchronization with the database (a flush or sync event), so the unspent version of the coin can be erased from the database.\n\nSuch a spent coin still occupies a full `cacheCoins` map entry, about 128 bytes plus its share of the bucket array. During IBD, a large part of the cache holds spent coins. All that's needed to record a spent coin is its outpoint (the map key); the coin data isn't used.\n\nThis PR periodically moves spent coin entries out of the map into a new coins view layer, `CoinsViewSpents`, which sits between the main cache and the database. It holds a sorted vector of `COutPoint`s (36 bytes each), with a small blocked bloom filter in front of it (2-4 bytes per entry). This cuts the memory per spent coin from about 140 bytes to about 40. The cache can hold more total coins between flushes, so there are fewer cache-full flushes, fewer cache misses, and fewer chainstate (LevelDB) reads and writes. More coins are created and spent within a single flush cycle, so they never reach the chainstate database. It's equivalent to increasing the main cache size.\n\nCompaction runs when the number of spent entries in the map reaches a threshold, about 1.3M for the default dbcache, scaled with the cache's maximum size (dbcache plus unused mempool space). The spents are sorted and merged into a new vector as they're removed from the map. As the cache continues to fill, when the number of spent coins in the map reaches 20% of the vector size, we run another compaction cycle. Each cycle adds to the vector but frees space in the map, for a net space gain. Compaction cycles are not chainstate synchronization events (unlike `Flush()` or `Sync()`). The 20% choice balances avoiding many uncompacted spents in the map versus the overhead of updating (adding to) the vector. It's a fixed percentage because we want the space savings to scale with the overhead of growing the vector. A tweak is that if the growth would exceed the initial threshold, we limit it to the threshold (we don't want the number of spents in the map to ever exceed the threshold). During a single flush cycle, compaction may run about 11 times (3 to 18 in my runs). Each merge briefly uses memory beyond the cache budget, about the size of the vector (360 MB for 10M spents, and it could be several GB with a very large dbcache).\n\nThe downside of compacting spents is that when a coin isn't found in the map, the spents layer must check its list before the lookup goes to the chainstate (disk) database. A coin in the list is reported as nonexistent, even though the database may still have it unspent. Checking the spents list has two parts. First, we check the bloom filter. If the filter returns false (not found), then we go directly to disk. This happens most of the time. If the filter returns true, it could be a false positive (measured rate 0.025%), so we must binary-search the vector. (If found there, it's treated the same as finding a spent coin in the map. If not found, we go to disk.) This filter check is fast since it accesses a single CPU cache line (much faster than binary search of a large vector).\n\nAt flush or sync, the cache's `BatchWrite()` call passes through the spents layer, which adds its outpoints to the front of the cursor (used to iterate the map's dirty entries). The database sees each one as an ordinary spent entry and erases it. So `CCoinsViewDB` and the `BatchWrite()` interface are unchanged.\n\nCompaction is enabled only for the main coins cache (`CoinsTip()`). The per-block cache, mempool views, and other `CCoinsViewCache` instances are unchanged. There's no new config option.\n\nWall-clock time reduction isn't the only or even necessarily the biggest benefit of this patch. It reduces disk writes, which reduces SSD wear. The lower disk I/O and CPU use reduce resource competition with other services running on the same system. It's just a more efficient use of memory, and thus I/O bandwidth and CPU.\n\nResults, mainnet `-reindex-chainstate`, dbcache=1000:\n\n| hardware | wall-clock improvement |\n|---|---|\n| Raspberry Pi 4, USB SSD (UAS off), to height 600k | −12.6% (54.6 h vs 62.4 h) |\n| Raspberry Pi 4, USB SSD (UAS), to height 600k | −14.7% (7.9 h vs 9.2 h) |\n| SATA HDD, to height 974k | −5.3% (8:14 vs 8:42) [^1] |\n| NVMe SSD, to height 974k | −2.1% (2:22 vs 2:25) |\n\nOn the NVMe SSD, CPU time is 8% lower and SMART-measured device writes are 15% lower (678 vs 798 GB). On the desktop runs, flushes drop by about 30%. LevelDB reads drop 11% on the NVMe SSD and 6% (UAS off) and 12% (UAS) on the Pi. The wall-clock advantage is largest on the Pi, where both I/O and CPU are limited, since each avoided read costs more there. Details are in [^2]. These runs used the previous version of this PR, which kept the vector inside `CCoinsViewCache`. Two NVMe SSD runs of the current version, compared with one new master run, averaged wall clock −3.5%, CPU time −9.4%, device writes −15% and LevelDB reads −11%.\n\nCrash safety: a flush can span several database batches, so after a crash partway through, `ReplayBlocks()` must be able to repair the chainstate. The risky case is a coin that was compacted as spent and then re-created in a reorg. If the flush erased the coin and then wrote it back, a crash in between could lose it. So at flush or sync, any outpoint that's also in the map is first dropped from the spents list, and the database sees only the map's entry. `feature_dbcrash.py` caught this in earlier versions, though it doesn't fail on every run.\n\nConcurrency with #35295's prevout fetchers: the new lookup paths are read-only, and the vector and filter are only modified after `StopFetching()` has joined the workers.\n\nSummary of commits:\n\n1. `coins: track spent cache entries on a separate linked list` lets spent entries be gathered without scanning the map. No behavior change.\n2. `coins: add CoinsViewSpents, a view layer holding compacted spent coins` adds the layer (vector, lookups) and the cursor change that presents its outpoints ahead of the map's entries at `BatchWrite()`, leaving out any that are also in the map.\n3. `coins: compact spent cache entries into a CoinsViewSpents base view` moves spent map entries into the layer. It's disabled by default.\n4. `test, fuzz: exercise spent-coin compaction aggressively`. The fuzz targets now read a compaction threshold from the input, so existing qa-assets seeds for these targets are interpreted differently.\n5. `validation: enable spent-coin compaction for the coins tip cache` adds the layer to the coins tip, sets the threshold from the cache size, and caps the large-cache flush trigger at 95% to leave room for a compaction.\n6. `coins: add a bloom filter in front of compact-spents lookups` cuts the cost of a lookup for a coin that isn't in the map (avoids binary search).\n7. `validation: log estimated in-use coins cache memory in UpdateTip` is optional. With compaction, the `cache=` figure in the log steps up and then plateaus, because freed map nodes stay in the pool's free lists. This adds a `cache_used=` estimate alongside it.\n\n[^1]: Master was run twice (8:45 and 8:39, a 1.2% difference). The master time shown is the mean.\n[^2]: [full benchmark results](#issuecomment-7330016835)",
     "labels": [
       {
         "id": 97470796,
@@ -52,11 +52,11 @@
       }
     ],
     "created_at": "2026-12-01T23:58:26Z",
-    "updated_at": "2026-12-07T19:14:08Z",
+    "updated_at": "2026-12-08T21:50:00Z",
     "mergeable": true,
     "mergeable_state": "blocked",
     "merged": false,
-    "merge_commit_sha": "106549a2fc34d6ade7773ea83371980ceef064e3",
+    "merge_commit_sha": "821ff33353f02b5870ca4378357578ed68417a75",
     "assignees": [],
     "requested_reviewers": [],
     "requested_teams": [],
@@ -64,7 +64,7 @@
     "head": {
       "label": "LarryRuane:2026-07-compact-spents",
       "ref": "2026-07-compact-spents",
-      "sha": "de80543c01b597a49637901719d11c832797aa3d",
+      "sha": "f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
       "user": {
         "login": "LarryRuane",
         "id": 8321330,
@@ -177,7 +177,7 @@
         "archived": false,
         "disabled": false,
         "visibility": "public",
-        "pushed_at": "2026-12-01T18:59:50Z",
+        "pushed_at": "2026-12-08T21:24:58Z",
         "created_at": "2019-03-19T15:31:01Z",
         "updated_at": "2026-09-28T16:58:07Z",
         "allow_forking": true,
@@ -201,7 +201,7 @@
     "base": {
       "label": "bitcoin:master",
       "ref": "master",
-      "sha": "5c4e8374074f1c247e88c4fc12fc5b8858e6ff6f",
+      "sha": "aa38c399a16365a2728a9879f65f8eb63674d3a9",
       "user": {
         "login": "bitcoin",
         "id": 528860,
@@ -298,12 +298,12 @@
         "svn_url": "https://github.com/bitcoin/bitcoin",
         "homepage": "https://bitcoincore.org/en/download",
         "language": "C++",
-        "forks_count": 39824,
-        "stargazers_count": 92026,
-        "watchers_count": 92026,
-        "size": 334698,
+        "forks_count": 39852,
+        "stargazers_count": 92220,
+        "watchers_count": 92220,
+        "size": 334908,
         "default_branch": "master",
-        "open_issues_count": 884,
+        "open_issues_count": 880,
         "is_template": false,
         "topics": [
           "bitcoin",
@@ -320,9 +320,9 @@
         "archived": false,
         "disabled": false,
         "visibility": "public",
-        "pushed_at": "2026-12-07T19:08:53Z",
+        "pushed_at": "2026-12-08T18:06:52Z",
         "created_at": "2010-12-19T15:16:43Z",
-        "updated_at": "2026-12-07T19:58:50Z",
+        "updated_at": "2026-12-08T21:07:31Z",
         "allow_forking": true,
         "license": {
           "key": "mit",
@@ -348,12 +348,12 @@
     },
     "author_association": "CONTRIBUTOR",
     "draft": true,
-    "additions": 839,
-    "deletions": 80,
-    "changed_files": 11,
-    "commits": 6,
+    "additions": 937,
+    "deletions": 67,
+    "changed_files": 13,
+    "commits": 7,
     "review_comments": 0,
-    "comments": 5
+    "comments": 6
   },
   "events": [
     {
@@ -395,206 +395,6 @@
         "date": "2026-11-11T06:57:41Z"
       },
       "sha": "e4d2c8baba1475c786e208b04491be44c8964f34"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGQ0M2UyZmNjMDUxYzA4YzNjMmMxOWVmYjZjMDNhNGFhMzc4YzJkNjA",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60",
-      "tree": {
-        "sha": "7861883eb35ef417686ad7e1efecc609ce4c57dc",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/7861883eb35ef417686ad7e1efecc609ce4c57dc"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e4d2c8baba1475c786e208b04491be44c8964f34",
-          "sha": "e4d2c8baba1475c786e208b04491be44c8964f34",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/e4d2c8baba1475c786e208b04491be44c8964f34"
-        }
-      ],
-      "message": "coins: add sorted outpoint vector to hold spent cache entries\n\nAdd `m_compact_spents`, a vector of `COutPoint`s, to `CCoinsViewCache`\nto hold spent coins in a more memory-efficient way. It can be considered\nan extension of the existing `cacheCoins` map; a spent coin can be in\neither place.\n\nAfter a coin in the cache is spent, its `Coin` fields are unused (except\nits output's `nValue` is set to -1). So we only need to store a spent\ncoin's outpoint. (The `CCoinsCacheEntry`'s flags are always `DIRTY` and\n`!FRESH`, so those don't need to be stored.) Using memory more\nefficiently means we can fit more coins in the cache, which increases\nthe cache hit ratio and reduces the frequency of cache flushes. It's\nequivalent to increasing the size of the cache.\n\nStoring a spent coin as an element of a vector requires 36 bytes (the\nminimum possible), versus about 128 bytes for a `cacheCoins` map entry.\n\nWhen looking for a coin in the cache, we must now look in two places,\nfirst the map, and, if not found, the compact spents vector. (In reorg\nscenarios, it's possible the coin could be in both places; the map takes\nprecedence. Similarly, the same spent coin could end up in the compact\nlist more than once, which is harmless.)\n\nTo speed up the compact spents lookup, we keep the vector sorted to\nenable binary search. (A later commit improves on this further.) It\nwould be inefficient to re-sort the vector with every new spent coin.\nInstead, we store spent coins in the map, as in the past. When there's a\nsignificant number of them, we migrate them from the map to the vector,\nthen sort the vector. This amortizes the overhead of the sort over many\ncache operations. This frees space in the map, more than the space used\nby the vector.\n\nWe can gather these spent coins in the map efficiently because they're\non a separate linked list.\n\nWhen the number of spents in the map again becomes significant, we\nmigrate them to the vector. Optimization: Instead of adding this group\nof N new spents to the end of the sorted vector of E existing spents,\nand then sorting the entire vector, we use a two-step process. We write\nthe new spents to a temporary vector, sort it, and then _merge_ the two\nvectors (one step of a merge sort), which has complexity\nO(N*log(N) + (E+N)), rather than O((E+N)*log(E+N)).\n\nThe merge writes into a newly allocated vector, so memory use briefly\nexceeds the cache budget by about the size of the vector (as already\nhappens when the map's bucket array is resized). This lasts only as long\nas the sort and merge (about 0.3 seconds on a desktop with a vector of\n10M entries). It may push some unrelated memory out to swap, but that's\nvery different from steadily using memory beyond the budget.\n\n`BatchWrite()` is given the compact spents list (`m_compact_spents`) in\naddition to the cursor (map). The map can also contain spent coins;\nspents from either source should be processed the same way. Before\n`BatchWrite()` is called (by `Flush()` or `Sync()`), the caller must\nremove all spent coins from the list that are also in the map, that is,\nthat are \"shadowed\" by the map. (Shadowing rarely happens, but could\nfollowing a reorg.) The method `RemoveShadowedSpents()` does this.\nThis is needed because otherwise a stale spent in the list could delete\nthe unspent coin the map holds for the same outpoint.\n\nA coin isn't marked FRESH if its outpoint is in the compact spents\nvector, for the same reason it isn't when a spent coin is in the map.\n\nCompaction is opt-in via `SetCompactSpentsThreshold()` (default:\ndisabled). It's intended only for the main cache (not the per-block\ncaches). It will be enabled in the next commit.",
-      "committer": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:55:02Z"
-      },
-      "author": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-11-12T22:19:35Z"
-      },
-      "sha": "d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDY0MGRhY2ZjMWU5MTNjZTdkYTE2NTA1YjBhOTc4YjZjNDZlOTVhNmM",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/640dacfc1e913ce7da16505b0a978b6c46e95a6c",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/640dacfc1e913ce7da16505b0a978b6c46e95a6c",
-      "tree": {
-        "sha": "ac2a3f8702b8c9b019771e2da8ce800f9a43c4cb",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/ac2a3f8702b8c9b019771e2da8ce800f9a43c4cb"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60",
-          "sha": "d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/d43e2fcc051c08c3c2c19efb6c03a4aa378c2d60"
-        }
-      ],
-      "message": "test, fuzz: exercise spent-coin compaction aggressively\n\nSet the compaction threshold in the coins fuzz targets\n(`coinscache_sim`, `coins_view`, `coins_view_db`, `coins_view_overlay`\nand `coins_view_stacked`) from the fuzz input, in the range 0 to 4. Small\nthresholds compact often but still leave some spent coins in the map\nbetween operations, and 0 disables compaction.\n\nThe existing simulation unit tests (`SimulationTest` and\n`updatecoins_simulation_test`) now set a random threshold of 0 to 3 on\neach cache in their stack. This mixes compacting and non-compacting\ncaches.\n\nAdd three unit tests. `compact_spents_lookup` checks that compacted\nspent coins aren't found by any lookup, even though the base view still\nholds them unspent, and that a flush erases them from the base.\n`compact_spents_shadowed_purged` checks that a coin spent and then\nre-created isn't passed to the base's `BatchWrite()` as spent.\n`compact_spents_sync` checks that the cache stays consistent after a\n`Sync()`, which clears the vector but keeps unspent map entries.",
-      "committer": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:55:02Z"
-      },
-      "author": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-07-28T05:42:48Z"
-      },
-      "sha": "640dacfc1e913ce7da16505b0a978b6c46e95a6c"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGJhMjdjMGRlOWUzNjBlYTVjOWEzNjY3ZjYwYjliMjM5MjMxMTZkMjA",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ba27c0de9e360ea5c9a3667f60b9b23923116d20",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/ba27c0de9e360ea5c9a3667f60b9b23923116d20",
-      "tree": {
-        "sha": "10e70307bd957cd550c1543cb062ef6fd8b0a955",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/10e70307bd957cd550c1543cb062ef6fd8b0a955"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/640dacfc1e913ce7da16505b0a978b6c46e95a6c",
-          "sha": "640dacfc1e913ce7da16505b0a978b6c46e95a6c",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/640dacfc1e913ce7da16505b0a978b6c46e95a6c"
-        }
-      ],
-      "message": "validation: enable spent-coin compaction for the coins tip cache\n\nEnable compaction for the main coins cache only, sized from the actual\ndbcache. For example, with dbcache=1024 (1 GiB, the usual default),\ncompact when the cache has accumulated about 1M spent map entries\n(roughly 1/8th of the total cache capacity). This is scaled down\nproportionally on memory-constrained nodes and up with larger caches.\nThe threshold is set in `InitCoinsCache()` and updated on\n`ResizeCoinsCaches()`. Every other `CCoinsViewCache` (mempool validation\nviews, the per-block `ConnectBlock` overlay, RPC helpers, tests) doesn't\nset the threshold, and compaction is disabled by default.\n\nAlso clamp `LargeCoinsCacheThreshold()` at 95% of total space. The fixed\n10 MiB headroom assumed cache usage grows smoothly per block. But a\ncompaction run can raise the measured usage by 36 bytes per compacted\nentry (up to ~3.5% of the cache) within a single block. So the headroom\nmust scale with the cache. For caches below ~200 MiB, the pre-existing\nterms already provide at least this much headroom, so behavior there is\nunchanged. Without the clamp, benchmarked reindexes hit\n`CoinsCacheSizeState::CRITICAL` (cache over budget) up to 12 times. With\nit, zero (same as master).\n\nIn debug builds, run `CCoinsViewCache::SanityCheck()` at every flush\nboundary (compiled out of release builds).",
-      "committer": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:55:02Z"
-      },
-      "author": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-11-12T23:04:37Z"
-      },
-      "sha": "ba27c0de9e360ea5c9a3667f60b9b23923116d20"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDA0NjhhZjNkNDQ3MGQ5NzE1NmM0ZjRjYjlmOGNjMGNlMjgwNzk2NTg",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/0468af3d4470d97156c4f4cb9f8cc0ce28079658",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/0468af3d4470d97156c4f4cb9f8cc0ce28079658",
-      "tree": {
-        "sha": "b4694050ec31753812fe5207f2fee3eddd120ebd",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/b4694050ec31753812fe5207f2fee3eddd120ebd"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ba27c0de9e360ea5c9a3667f60b9b23923116d20",
-          "sha": "ba27c0de9e360ea5c9a3667f60b9b23923116d20",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/ba27c0de9e360ea5c9a3667f60b9b23923116d20"
-        }
-      ],
-      "message": "coins: add a blocked bloom filter in front of compact-spents lookups\n\nThis commit is a performance-only improvement.\n\nWhenever a coin is looked up, there's a good chance we'll find it\nunspent in the cache, especially if the cache is large or the coin\nwas recently created.\n\nBut if it's not found in the cache, previous commits require a binary\nsearch of the compact spents list (vector). Only if it's not found\nthere (which is almost always the case, or this would be a double-spend\nattempt) do we search for the coin on disk (base view), where there's a\ngood chance it will be found (or else the input is invalid).\n\nA binary search of a large vector (the compact spents vector can have\nmillions of entries) is bad from a CPU cache perspective, since almost\nevery probe is a cache miss.\n\nTo mitigate this problem, this commit adds `CompactSpentsFilter`, a\nblocked bloom filter, so that a negative lookup usually needs only a\nsingle 64-byte cache-line read. We only need to binary search if we\nget a positive bloom filter result (in practice, rarely). The false\npositive rate is at most about 0.1%, and the measured average was\naround 1 in 4,000.\n\nA bloom filter can't give false negatives, and correctness depends on\nthat, so when a debug build gets a negative filter result, it verifies\nthat the binary search fails.\n\n`CompactSpents()`, which moves all spent coins from the map to the\nvector, is the only place the vector is added to (or created), so it\nmaintains the filter. The vector only grows within a flush cycle, so\n`CompactSpents()` inserts just the new entries unless the filter must\ngrow. The filter doubles when it grows, so it's rebuilt only a few times\nper flush cycle, at the new size (known exactly). It's cleared along\nwith the vector at each flush.\n\nWe don't touch the filter when `RemoveShadowedSpents()` runs, because\na stale filter entry can only cause a false positive.\n\nThe filter takes about 2-4 bytes per 36-byte entry, which is counted\nin `DynamicMemoryUsage()`.\n\nThe block and bit positions come from the outpoint (whose txid is\nalready uniform) mixed with a per-instance salt. A peer that grinds\ntxids could at worst raise the false positive rate, which degrades to\nthe binary search. The hash's intentional integer wraparound is added to\nthe ubsan suppressions, as `CBloomFilter::Hash` is.\n\n; Conflicts:\n;\tsrc/test/coins_tests.cpp\n;\tsrc/validation.h",
-      "committer": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:55:02Z"
-      },
-      "author": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:38:45Z"
-      },
-      "sha": "0468af3d4470d97156c4f4cb9f8cc0ce28079658"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGRlODA1NDNjMDFiNTk3YTQ5NjM3OTAxNzE5ZDExYzgzMjc5N2FhM2Q",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/de80543c01b597a49637901719d11c832797aa3d",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/de80543c01b597a49637901719d11c832797aa3d",
-      "tree": {
-        "sha": "f34ea63d606a158aeebda6037bbbf7e4ba08d3e9",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/f34ea63d606a158aeebda6037bbbf7e4ba08d3e9"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/0468af3d4470d97156c4f4cb9f8cc0ce28079658",
-          "sha": "0468af3d4470d97156c4f4cb9f8cc0ce28079658",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/0468af3d4470d97156c4f4cb9f8cc0ce28079658"
-        }
-      ],
-      "message": "validation: log estimated in-use coins cache memory in UpdateTip\n\nThe `cache=` figure in the UpdateTip log line includes the pool memory\nresource's free lists. Map nodes freed by compaction stay there for\nreuse, so `cache=` doesn't drop when spents are compacted. It steps up\ninstead, by the size of the vector.\n\nAdd `cache_used=`, an estimate of the memory actually in use, so the\neffect of compaction is visible. The map node size is implementation\ndefined, so it's estimated. `cache=` is unchanged.",
-      "committer": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-12-01T18:55:02Z"
-      },
-      "author": {
-        "name": "Larry Ruane",
-        "email": "larryruane@gmail.com",
-        "date": "2026-11-25T22:27:33Z"
-      },
-      "sha": "de80543c01b597a49637901719d11c832797aa3d"
     },
     {
       "event": "labeled",
@@ -661,9 +461,9 @@
       "commit_id": null,
       "commit_url": null,
       "created_at": "2026-12-01T23:58:38Z",
-      "updated_at": "2026-12-07T19:14:08Z",
+      "updated_at": "2026-12-08T21:25:29Z",
       "author_association": "CONTRIBUTOR",
-      "body": "<!--e57a25ab6845829454e8d69fc972939a-->\n\nThe following sections might be updated with supplementary metadata relevant to reviewers and maintainers.\n\n<!--006a51241073e994b41acfe9ec718e94-->\n### External sites\n\n* Code coverage & benchmarks: https://corecheck.dev/bitcoin/bitcoin/pulls/37038\n* Ralph review <img src=https://review.fish.foo/assets/bitcoin/bitcoin/37038.png alt=\"Ralph review status\"> https://git.fish.foo/bitcoin/bitcoin/pulls/37038#author-ralph\n<!--021abf342d371248e50ceaed478a90ca-->\n### Reviews\nSee [the guideline](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md#code-review) and [AI policy](https://github.com/bitcoin/bitcoin/blob/master/doc/AI_POLICY.md) for information on the review process.\nA summary of reviews will appear here.\n<!--174a7506f384e20aa4161008e828411d-->\n### Conflicts\nReviewers, this pull request conflicts with the following ones:\n\n* [#36904](https://github.com/bitcoin/bitcoin/pull/36904) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36904.svg\"></sub> (log: Remove trailing and embedded newlines from log messages by maflcko)\n* [#36603](https://github.com/bitcoin/bitcoin/pull/36603) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36603.svg\"></sub> (Improve loadtxoutset performance by ajtowns)\n* [#36496](https://github.com/bitcoin/bitcoin/pull/36496) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36496.svg\"></sub> (coins: avoid redundant prevout preparation allocations by l0rinc)\n* [#34864](https://github.com/bitcoin/bitcoin/pull/34864) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/34864.svg\"></sub> (coins: tighten cache entry state invariants by l0rinc)\n* [#34778](https://github.com/bitcoin/bitcoin/pull/34778) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/34778.svg\"></sub> (logging: rewrite macros to enforce restrictions at compile-time, improve efficiency and usability by ryanofsky)\n* [#29256](https://github.com/bitcoin/bitcoin/pull/29256) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/29256.svg\"></sub> (log, refactor: Allow log macros to accept context arguments by ryanofsky)\n\nIf you consider this pull request important, please also help to review the conflicting pull requests. Ideally, start with the one that should be merged first.\n<!--5faf32d7da4f0f540f40219e4f7537a3-->\n### LLM Linter (✨ experimental)\n\n\n\nPossible places where named args for integral literals may be used (e.g. `func(x, /*named_arg=*/0)` in C++, and `func(x, named_arg=0)` in Python):\n\n- `src/test/coins_tests.cpp`: `base.AddCoin(outpoint, Coin{CTxOut{i + 1, CScript{}}, 1, false}, false)`\n- `src/test/coins_tests.cpp`: `base.AddCoin(recreated, Coin{CTxOut{1, CScript{}}, 1, false}, false)`\n- `src/test/coins_tests.cpp`: `base.AddCoin(spent, Coin{CTxOut{2, CScript{}}, 1, false}, false)`\n- `src/test/coins_tests.cpp`: `base.AddCoin(spent.back(), Coin{CTxOut{1, CScript{}}, 1, false}, false)`\n- `src/test/coins_tests.cpp`: `base.AddCoin(kept.back(), Coin{CTxOut{2, CScript{}}, 1, false}, false)`\n- `src/test/coins_tests.cpp`: `cache.AddCoin(spent[0], Coin{CTxOut{3, CScript{}}, 2, false}, false)`\n\n\n\n<sup>2026-12-01 23:58:55</sup>\n",
+      "body": "<!--e57a25ab6845829454e8d69fc972939a-->\n\nThe following sections might be updated with supplementary metadata relevant to reviewers and maintainers.\n\n<!--006a51241073e994b41acfe9ec718e94-->\n### External sites\n\n* Code coverage & benchmarks: https://corecheck.dev/bitcoin/bitcoin/pulls/37038\n* Ralph review <img src=https://review.fish.foo/assets/bitcoin/bitcoin/37038.png alt=\"Ralph review status\"> https://git.fish.foo/bitcoin/bitcoin/pulls/37038#author-ralph\n<!--021abf342d371248e50ceaed478a90ca-->\n### Reviews\nSee [the guideline](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md#code-review) and [AI policy](https://github.com/bitcoin/bitcoin/blob/master/doc/AI_POLICY.md) for information on the review process.\nA summary of reviews will appear here.\n<!--174a7506f384e20aa4161008e828411d-->\n### Conflicts\nReviewers, this pull request conflicts with the following ones:\n\n* [#36904](https://github.com/bitcoin/bitcoin/pull/36904) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36904.svg\"></sub> (log: Remove trailing and embedded newlines from log messages by maflcko)\n* [#36603](https://github.com/bitcoin/bitcoin/pull/36603) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36603.svg\"></sub> (Improve loadtxoutset performance by ajtowns)\n* [#36496](https://github.com/bitcoin/bitcoin/pull/36496) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/36496.svg\"></sub> (coins: avoid redundant prevout preparation allocations by l0rinc)\n* [#34864](https://github.com/bitcoin/bitcoin/pull/34864) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/34864.svg\"></sub> (coins: tighten cache entry state invariants by l0rinc)\n* [#34778](https://github.com/bitcoin/bitcoin/pull/34778) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/34778.svg\"></sub> (logging: rewrite macros to enforce restrictions at compile-time, improve efficiency and usability by ryanofsky)\n* [#29256](https://github.com/bitcoin/bitcoin/pull/29256) <sub><img src=\"https://drahtbot.space/ack_count/bitcoin/bitcoin/29256.svg\"></sub> (log, refactor: Allow log macros to accept context arguments by ryanofsky)\n\nIf you consider this pull request important, please also help to review the conflicting pull requests. Ideally, start with the one that should be merged first.\n<!--5faf32d7da4f0f540f40219e4f7537a3-->\n### LLM Linter (✨ experimental)\n\n\n\nPossible typos and grammar issues:\n\n- `src/coins.cpp`: `a compacted spent 36 bytes` → `a compacted spent takes 36 bytes` [the sentence is grammatically broken]\n- `src/coins.h`: `whenever there are about threshold of them` → `whenever there are at least threshold of them` [the original phrasing is unclear]\n\n\n\n<sup>2026-12-08 21:25:29</sup>\n",
       "user": {
         "login": "DrahtBot",
         "id": 39886733,
@@ -719,9 +519,9 @@
       "commit_id": null,
       "commit_url": null,
       "created_at": "2026-12-01T23:59:54Z",
-      "updated_at": "2026-12-02T16:52:48Z",
+      "updated_at": "2026-12-08T21:44:53Z",
       "author_association": "CONTRIBUTOR",
-      "body": "### Benchmark details\r\n\r\nAll runs: mainnet `-reindex-chainstate`, dbcache=1000, base e211dd0186, networking off, `txindex` and `blockfilterindex` off, page cache dropped before each run. Desktop runs stop at height 974000, Pi runs at 600000.\r\n\r\nDesktop: AMD Ryzen 9 5950X, 64 GB RAM.\r\n\r\nNVMe SSD (Samsung 980 PRO 2 TB):\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 2:25:20 | 2:22:20 | −2.1% |\r\n| user CPU | 17,895 s | 16,468 s | −8.0% |\r\n| system CPU | 2,117 s | 1,854 s | −12.4% |\r\n| device writes (SMART) | 798 GB | 678 GB | −15.0% |\r\n| flushes | 157 | 108 | −31% |\r\n| LevelDB lookups | 681.9M | 606.0M | −11.1% |\r\n\r\nSATA HDD (Seagate ST4000DM004 4 TB), master run twice:\r\n\r\n| | master (mean) | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 8:42:09 (8:45:12, 8:39:05) | 8:14:29 | −5.3% |\r\n| user CPU | 17,936 s | 17,004 s | −5.2% |\r\n| system CPU | 2,126 s | 2,010 s | −5.5% |\r\n| flushes | 157 | 108 | −31% |\r\n\r\nRaspberry Pi 4 (4 GB RAM), 1 TB SATA SSD (APS-SL3N-1T) in a USB 3 enclosure with UAS disabled:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 62:26:39 | 54:34:58 | −12.6% |\r\n| user CPU | 33,752 s | 32,232 s | −4.5% |\r\n| system CPU | 30,916 s | 26,763 s | −13.4% |\r\n| flushes | 79 | 69 | −13% |\r\n| LevelDB lookups | 182.8M | 171.8M | −6.0% |\r\n\r\nThe same Pi and SSD with UAS enabled, so the drive can queue many reads at once (queue depth 29 instead of 1), and the prevout fetch threads can overlap them. With UAS, the kernel picked a 64 MB readahead for this enclosure, which thrashed the page cache, so `read_ahead_kb` was set to 128 (the usual default). Same binaries as above:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 9:13:27 | 7:52:18 | −14.7% |\r\n| user CPU | 30,239 s | 27,783 s | −8.1% |\r\n| system CPU | 20,036 s | 15,647 s | −21.9% |\r\n| flushes | 43 | 30 | −30% |\r\n| LevelDB lookups | 202.8M | 179.1M | −11.7% |\r\n\r\nRaspberry Pi 4, 4 TB HDD over USB. Master ran for 24 hours and reached height 449741, then the branch ran to the same height. Times are to the UpdateTip for that height:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 24:00:08 | 21:50:52 | −9.0% |\r\n| user CPU | 11,574 s | 11,202 s | −3.2% |\r\n| system CPU | 4,197 s | 3,801 s | −9.4% |\r\n| flushes | 33 | 30 | −9% |\r\n| LevelDB lookups | 78.9M | 74.4M | −5.7% |\r\n\r\nDesktop NVMe SSD again, with `-dbcache=40000`. The cache peaked at about 29.8 GB, so it never filled. The only writes were two periodic syncs and the one at shutdown, and compaction never triggered:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 2:37:02 | 2:36:43 | −0.2% |\r\n| user CPU | 12,130 s | 12,137 s | +0.1% |\r\n| system CPU | 1,171 s | 1,229 s | +5.0% |\r\n| device writes (SMART) | 161 GB | 158 GB | −1.9% |",
+      "body": "### Benchmark details\r\n\r\nUpdate: the tables below are from the previous version of this PR, which kept the vector inside `CCoinsViewCache`. The current version, with the separate `CoinsViewSpents` layer, has only been run on the desktop NVMe SSD. It was run twice and compared with one new master run (base 5c4e837407). Only small cleanups were made after these runs:\r\n\r\n| | master | branch (mean) | change |\r\n|---|---|---|---|\r\n| wall clock | 2:31:43 | 2:26:23 (2:27:27, 2:25:19) | −3.5% |\r\n| user CPU | 18,727 s | 17,066 s | −8.9% |\r\n| system CPU | 2,239 s | 1,930 s | −13.8% |\r\n| device writes (SMART) | 800 GB | 679 GB | −15.1% |\r\n| LevelDB lookups | 682.4M | 606.2M | −11.2% |\r\n\r\nAll runs: mainnet `-reindex-chainstate`, dbcache=1000, base e211dd0186, networking off, `txindex` and `blockfilterindex` off, page cache dropped before each run. Desktop runs stop at height 974000, Pi runs at 600000.\r\n\r\nDesktop: AMD Ryzen 9 5950X, 64 GB RAM.\r\n\r\nNVMe SSD (Samsung 980 PRO 2 TB):\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 2:25:20 | 2:22:20 | −2.1% |\r\n| user CPU | 17,895 s | 16,468 s | −8.0% |\r\n| system CPU | 2,117 s | 1,854 s | −12.4% |\r\n| device writes (SMART) | 798 GB | 678 GB | −15.0% |\r\n| flushes | 157 | 108 | −31% |\r\n| LevelDB lookups | 681.9M | 606.0M | −11.1% |\r\n\r\nSATA HDD (Seagate ST4000DM004 4 TB), master run twice:\r\n\r\n| | master (mean) | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 8:42:09 (8:45:12, 8:39:05) | 8:14:29 | −5.3% |\r\n| user CPU | 17,936 s | 17,004 s | −5.2% |\r\n| system CPU | 2,126 s | 2,010 s | −5.5% |\r\n| flushes | 157 | 108 | −31% |\r\n\r\nRaspberry Pi 4 (4 GB RAM), 1 TB SATA SSD (APS-SL3N-1T) in a USB 3 enclosure with UAS disabled:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 62:26:39 | 54:34:58 | −12.6% |\r\n| user CPU | 33,752 s | 32,232 s | −4.5% |\r\n| system CPU | 30,916 s | 26,763 s | −13.4% |\r\n| flushes | 79 | 69 | −13% |\r\n| LevelDB lookups | 182.8M | 171.8M | −6.0% |\r\n\r\nThe same Pi and SSD with UAS enabled, so the drive can queue many reads at once (queue depth 29 instead of 1), and the prevout fetch threads can overlap them. With UAS, the kernel picked a 64 MB readahead for this enclosure, which thrashed the page cache, so `read_ahead_kb` was set to 128 (the usual default). Same binaries as above:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 9:13:27 | 7:52:18 | −14.7% |\r\n| user CPU | 30,239 s | 27,783 s | −8.1% |\r\n| system CPU | 20,036 s | 15,647 s | −21.9% |\r\n| flushes | 43 | 30 | −30% |\r\n| LevelDB lookups | 202.8M | 179.1M | −11.7% |\r\n\r\nRaspberry Pi 4, 4 TB HDD over USB. Master ran for 24 hours and reached height 449741, then the branch ran to the same height. Times are to the UpdateTip for that height:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 24:00:08 | 21:50:52 | −9.0% |\r\n| user CPU | 11,574 s | 11,202 s | −3.2% |\r\n| system CPU | 4,197 s | 3,801 s | −9.4% |\r\n| flushes | 33 | 30 | −9% |\r\n| LevelDB lookups | 78.9M | 74.4M | −5.7% |\r\n\r\nDesktop NVMe SSD again, with `-dbcache=40000`. The cache peaked at about 29.8 GB, so it never filled. The only writes were two periodic syncs and the one at shutdown, and compaction never triggered:\r\n\r\n| | master | branch | change |\r\n|---|---|---|---|\r\n| wall clock | 2:37:02 | 2:36:43 | −0.2% |\r\n| user CPU | 12,130 s | 12,137 s | +0.1% |\r\n| system CPU | 1,171 s | 1,229 s | +5.0% |\r\n| device writes (SMART) | 161 GB | 158 GB | −1.9% |",
       "user": {
         "login": "LarryRuane",
         "id": 8321330,
@@ -1013,6 +813,335 @@
       "commit_id": null,
       "commit_url": null,
       "created_at": "2026-12-06T17:35:46Z"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGExYmMwNTEzODg5ZjYzMGE3NmZkNmY3YmUxMjZiMTA4YTE2NjdmZjg",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/a1bc0513889f630a76fd6f7be126b108a1667ff8",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/a1bc0513889f630a76fd6f7be126b108a1667ff8",
+      "tree": {
+        "sha": "29ff1876d57bf0cf55a4d8af041b68f592a2a11e",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/29ff1876d57bf0cf55a4d8af041b68f592a2a11e"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e4d2c8baba1475c786e208b04491be44c8964f34",
+          "sha": "e4d2c8baba1475c786e208b04491be44c8964f34",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/e4d2c8baba1475c786e208b04491be44c8964f34"
+        }
+      ],
+      "message": "coins: add CoinsViewSpents, a view layer holding compacted spent coins\n\nAdd a new layer between the `CoinsTip()` (main memory) cache and the\nLevelDB database (txdb) layer that stores spent coins compactly as a\nvector of `COutPoint` entries. This allows the main cache to delete\nthose entries from its `cacheCoins` map.\n\nThis commit only adds the framework. Nothing uses the new layer yet. The\nnext commit adds the code that moves spent coins into it, and a later\ncommit enables that for the main cache.\n\nThe main cache will use the layer through a small interface in\n`coins.h`, `CompactSpentsView`, so that `coins.cpp` doesn't have to\ninclude `coinsspents.h` (that would be a circular dependency).\n\nAfter a coin in the cache is spent, its `Coin` fields are unused (except\nits output's `nValue` is set to -1). So we only need to store a spent\ncoin's outpoint. (The `CCoinsCacheEntry`'s flags are always `DIRTY` and\n`!FRESH`, so those don't need to be stored.) Storing a spent coin as an\nelement of a vector requires 36 bytes (the size of an outpoint), versus\nabout 128 bytes for a `cacheCoins` map entry.\n\nWhen a spent coin that's been moved to the compact spent coin layer is\nlooked up in the main cache, it won't be found in its map, so the lookup\nwill now be forwarded to the compact spent layer instead of the txdb\nlayer. The spent layer \"intercepts\" the lookup request and looks for the\ncoin in its vector. If the spent coin is found, a not-found result is\nreturned to the main cache layer, which has the same effect as the main\nlayer finding a spent coin in its map.\n\nIf the spent layer doesn't find the coin in its vector, it forwards the\nlookup to the database (txdb) layer.\n\nThe vector is kept sorted so it can be binary searched. `AddSpents()`\nadds a group of spents to it. Optimization: Instead of adding this group\nof N new spents to the end of the sorted vector of E existing spents,\nand then sorting the entire vector, we use a two-step process. We sort\nthe new spents on their own, and then _merge_ the two vectors (one step\nof a merge sort), which has complexity O(N*log(N) + (E+N)), rather than\nO((E+N)*log(E+N)). Detail: using `std::set_union` instead of\n`std::merge` drops any duplicates.\n\nThe merge writes into a newly allocated vector, so memory use briefly\nexceeds the cache budget by about the size of the vector (as already\nhappens when the map's bucket array is resized). This lasts only as long\nas the sort and merge (about 0.3 seconds on a desktop with a vector of\n10M entries). It may push some unrelated memory out to swap, but that's\nvery different from steadily using memory beyond the budget.\n\nWhen the main cache is flushed or synced, the spent layer's\n`BatchWrite()` gives the cursor a reference to its vector. As the txdb\nlayer iterates, the cursor presents each outpoint as an ordinary spent\nmap entry, so the txdb layer doesn't need to change. The cursor reuses a\nsingle temporary entry for this, so there's no memory spike.\n\nIn reorg scenarios, a coin can be in both the main map (re-created) and\nthe spents vector. The map takes precedence. `PrependSpents()` removes\nthese coins from the vector, so the txdb layer sees only the map's\nentry. Passing down both wouldn't be safe. A large flush is written as\nseveral database batches, so a crash could happen after the coin is\nerased but before it's written again. `ReplayBlocks()` might not restore\nit, because the block that spent it is no longer in the chain (due to a\nreorg). If the map's entry is `FRESH`, that flag is cleared, because the\ndatabase may still have the coin.",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:34:45Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-07T23:14:59Z"
+      },
+      "sha": "a1bc0513889f630a76fd6f7be126b108a1667ff8"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDhmNDcxZGVkNWZkM2MwYzI2YzE1YzQ2MTA2MzAwODI2MjhmZTc1MmE",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8f471ded5fd3c0c26c15c4610630082628fe752a",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/8f471ded5fd3c0c26c15c4610630082628fe752a",
+      "tree": {
+        "sha": "791b1cc64196310d330a136633adf8ac0a5a6ba9",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/791b1cc64196310d330a136633adf8ac0a5a6ba9"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/a1bc0513889f630a76fd6f7be126b108a1667ff8",
+          "sha": "a1bc0513889f630a76fd6f7be126b108a1667ff8",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/a1bc0513889f630a76fd6f7be126b108a1667ff8"
+        }
+      ],
+      "message": "coins: compact spent cache entries into a CoinsViewSpents base view\n\nIt would be inefficient to update the spent layer's sorted vector with\nevery new spent coin. Instead, we store spent coins in the map, as in\nthe past. When there's a significant number of them, we migrate them\nfrom the map to the vector. This amortizes the overhead of the sort and\nmerge over many cache operations. This frees more space in the map than\nwhat's used by the vector.\n\nThe cache decides when to do this. Whenever it may have a new spent\nentry (in `SpendCoin()` and `BatchWrite()`), it checks the number of\nspents in its map, and if there are enough, `CompactSpents()` moves them\nall to the spent layer. This doesn't require a flush or sync (and can\nhappen in the middle of updating the coins for a single block).\n\nWe can gather these spent coins in the map efficiently because they're\non a separate linked list.\n\nThe first compaction after a flush or sync happens when the number of\nspents in the map reaches a threshold. After that, it happens when they\nreach 20% of the size of the vector (but no more than the threshold).\nEach compaction rewrites the entire vector, so it costs more as the\nvector grows. While the vector is small, we compact often, which frees\nmemory sooner. As it grows, we wait for more spents to accumulate, so\nthe benefit scales with the cost.\n\nCompaction is opt-in via `ConfigureCompactSpents()` (default: disabled).\nIt's intended only for the main cache (not the per-block caches). It\nwill be enabled in a later commit.",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:34:50Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-07T23:43:27Z"
+      },
+      "sha": "8f471ded5fd3c0c26c15c4610630082628fe752a"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDI3ZTk1NjdkZjYwYWZjMWYzNWYzNjMxZTYwODljNzM0YmY4ODBhN2I",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/27e9567df60afc1f35f3631e6089c734bf880a7b",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/27e9567df60afc1f35f3631e6089c734bf880a7b",
+      "tree": {
+        "sha": "7b5179527196dea7aaea0a52e51af100fca4520c",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/7b5179527196dea7aaea0a52e51af100fca4520c"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8f471ded5fd3c0c26c15c4610630082628fe752a",
+          "sha": "8f471ded5fd3c0c26c15c4610630082628fe752a",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/8f471ded5fd3c0c26c15c4610630082628fe752a"
+        }
+      ],
+      "message": "test, fuzz: exercise spent-coin compaction aggressively\n\nAdd a `CoinsViewSpents` layer to the coins fuzz targets\n(`coinscache_sim`, `coins_view`, `coins_view_db` and\n`coins_view_stacked`), and set the compaction threshold of the cache\nabove it from the fuzz input, in the range 0 to 4. Small thresholds\ncompact often but still leave some spent coins in the map between\noperations, and 0 disables compaction.\n\nThe existing simulation unit tests (`SimulationTest` and\n`updatecoins_simulation_test`) now have a `CoinsViewSpents` layer\nbelow their stack of caches. Set a random threshold of 0 to 3 each\ntime the bottom cache is created. The caches above it don't compact,\nas in production.\n\nAdd three unit tests. `compact_spents_lookup` checks that compacted\nspent coins aren't found by any lookup, even though the base view still\nholds them unspent, and that a flush erases them from the base.\n`compact_spents_recreated` checks that if a compacted coin is\nre-created, only the new coin is passed to the base's `BatchWrite()`\n(for both a flush and a sync), and that if it's then spent again, it's\nerased from the base. `compact_spents_sync` checks that the cache stays\nconsistent after a `Sync()`, which clears the vector but keeps unspent\nmap entries.",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:35:00Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T02:34:31Z"
+      },
+      "sha": "27e9567df60afc1f35f3631e6089c734bf880a7b"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGU4ZDBkOGI2MTgyYTNhNTJjOTcwMmNjNDEzNjdkZDEzNGYyZTBiOTI",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e8d0d8b6182a3a52c9702cc41367dd134f2e0b92",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/e8d0d8b6182a3a52c9702cc41367dd134f2e0b92",
+      "tree": {
+        "sha": "627660b51db057901f14d11e517ca3a96e14ec47",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/627660b51db057901f14d11e517ca3a96e14ec47"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/27e9567df60afc1f35f3631e6089c734bf880a7b",
+          "sha": "27e9567df60afc1f35f3631e6089c734bf880a7b",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/27e9567df60afc1f35f3631e6089c734bf880a7b"
+        }
+      ],
+      "message": "validation: enable spent-coin compaction for the coins tip cache\n\nAdd the `CoinsViewSpents` layer to `CoinsViews`, between the main coins\ncache and the database's error catcher, and enable compaction for the\nmain coins cache only.\n\nThe threshold is sized from the cache's maximum size, which includes\nunused mempool space. For example, with dbcache=1024 (1 GiB, the usual\ndefault) and the default maxmempool, compact when the cache has\naccumulated about 1.3M spent map entries (roughly 1/8th of the total\ncache capacity). This is scaled down proportionally on\nmemory-constrained nodes and up with larger caches. The threshold is set\nin `InitCoinsCache()` and updated on `ResizeCoinsCaches()`. Every other\n`CCoinsViewCache` (mempool validation views, the per-block\n`ConnectBlock` overlay, RPC helpers) leaves compaction disabled, which\nis the default.\n\nAlso clamp `LargeCoinsCacheThreshold()` at 95% of total space. The fixed\n10 MiB headroom assumed cache usage grows smoothly per block. But a\ncompaction run can raise the measured usage by 36 bytes per compacted\nentry (up to ~3.5% of the cache) within a single block. So the headroom\nmust scale with the cache. For caches below ~200 MiB, the pre-existing\nterms already provide at least this much headroom, so behavior there is\nunchanged. Without the clamp, benchmarked reindexes hit\n`CoinsCacheSizeState::CRITICAL` (cache over budget) up to 12 times. With\nit, zero (same as master).\n\nIn debug builds, run `CCoinsViewCache::SanityCheck()` before each flush\nor sync (compiled out of release builds).",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:35:00Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T05:00:52Z"
+      },
+      "sha": "e8d0d8b6182a3a52c9702cc41367dd134f2e0b92"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGEyNTI5Nzk5MTM3NmJjN2E1MWY2YTEwOTAxNmVhZjRhNGEzMGZiYWQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/a25297991376bc7a51f6a109016eaf4a4a30fbad",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/a25297991376bc7a51f6a109016eaf4a4a30fbad",
+      "tree": {
+        "sha": "a37256e40c8082f7c3df207af820e71affce8b2e",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/a37256e40c8082f7c3df207af820e71affce8b2e"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e8d0d8b6182a3a52c9702cc41367dd134f2e0b92",
+          "sha": "e8d0d8b6182a3a52c9702cc41367dd134f2e0b92",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/e8d0d8b6182a3a52c9702cc41367dd134f2e0b92"
+        }
+      ],
+      "message": "coins: add a bloom filter in front of compact-spents lookups\n\nThis commit is a performance-only improvement.\n\nWhenever a coin is looked up, there's a good chance we'll find it\nunspent in the cache, especially if the cache is large or the coin was\nrecently created.\n\nIf it's not found in the cache, previous commits require a binary search\nof the compact spents list (vector). Only if it's not found there (which\nis almost always the case, or this could be a double-spend attempt, for\nexample) do we search for the coin on disk (base view), where it's\nlikely to be found (or else the input is invalid).\n\nA binary search of a large vector (the compact spents vector can have\nmillions of entries) is bad from a CPU cache perspective, since almost\nevery probe is a cache miss.\n\nTo mitigate this problem, this commit adds `CompactSpentsFilter`, a\nblocked bloom filter, so that a negative lookup usually needs only a\nsingle 64-byte cache-line read. We only need to binary search if we get\na positive bloom filter result (in practice, rarely). The false positive\nrate is at most about 0.1%, and the measured average was around 1 in\n4,000.\n\nA bloom filter can't give false negatives, and correctness depends on\nthat, so when a debug build gets a negative filter result, it verifies\nthat the binary search fails.\n\n`AddSpents()` is the only place the vector is added to (or created), so\nthat function maintains the filter. The vector only grows within a flush\ncycle, so `AddSpents()` inserts just the new entries unless the filter\nmust grow. The filter doubles when it grows, so it's rebuilt only a few\ntimes per flush cycle, at the new size (known exactly). It's cleared\nalong with the vector at each flush or sync.\n\nThe filter takes about 2-4 bytes per 36-byte entry, which is counted in\n`DynamicMemoryUsage()`.\n\nThe block and bit positions come from the outpoint (whose txid is\nalready uniform) mixed with a per-instance salt. To grind txids against\na node, a peer would have to know its salt. At worst that would raise\nthe false positive rate on that one node, which degrades to the binary\nsearch. The hash's intentional integer wraparound is added to the ubsan\nsuppressions, as `CBloomFilter::Hash` is.",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:35:08Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:35:08Z"
+      },
+      "sha": "a25297991376bc7a51f6a109016eaf4a4a30fbad"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGYyMmJkZmE5YWE1NTA2ZDFkZWVhZWEyYzlhMmQ4ZWJiYzI0ZWUyYmI",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
+      "tree": {
+        "sha": "bec2561a211a83beb6579c2effff5044d05ca873",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/bec2561a211a83beb6579c2effff5044d05ca873"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/a25297991376bc7a51f6a109016eaf4a4a30fbad",
+          "sha": "a25297991376bc7a51f6a109016eaf4a4a30fbad",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/a25297991376bc7a51f6a109016eaf4a4a30fbad"
+        }
+      ],
+      "message": "validation: log estimated in-use coins cache memory in UpdateTip\n\nThe `cache=` figure in the UpdateTip log line includes the pool memory\nresource's free lists. Map nodes freed by spent-coin compaction stay\nthere for reuse, so `cache=` doesn't drop when spents are compacted. It\nsteps up instead, by the growth of the vector and its filter.\n\nAdd `cache_used=`, an estimate of the memory actually in use, so the\neffect of compaction is visible. The map node size is implementation\ndefined, so it's estimated. `cache=` is unchanged.",
+      "committer": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T20:35:08Z"
+      },
+      "author": {
+        "name": "Larry Ruane",
+        "email": "larryruane@gmail.com",
+        "date": "2026-12-08T18:47:32Z"
+      },
+      "sha": "f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb"
+    },
+    {
+      "event": "head_ref_force_pushed",
+      "id": 38676755276,
+      "node_id": "HRFPE_lADOABII588AAAABkVhuSM8AAAAJAVBzTA",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/38676755276",
+      "actor": {
+        "login": "LarryRuane",
+        "id": 8321330,
+        "node_id": "MDQ6VXNlcjgzMjEzMzA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/8321330?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/LarryRuane",
+        "html_url": "https://github.com/LarryRuane",
+        "followers_url": "https://api.github.com/users/LarryRuane/followers",
+        "following_url": "https://api.github.com/users/LarryRuane/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/LarryRuane/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/LarryRuane/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/LarryRuane/subscriptions",
+        "organizations_url": "https://api.github.com/users/LarryRuane/orgs",
+        "repos_url": "https://api.github.com/users/LarryRuane/repos",
+        "events_url": "https://api.github.com/users/LarryRuane/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/LarryRuane/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": "f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
+      "commit_url": "https://api.github.com/repos/LarryRuane/bitcoin/commits/f22bdfa9aa5506d1deeaea2c9a2d8ebbc24ee2bb",
+      "created_at": "2026-12-08T21:24:59Z"
+    },
+    {
+      "event": "commented",
+      "id": 7532347565,
+      "node_id": "IC_kwDOABII588AAAABwPaArQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/comments/7532347565",
+      "actor": {
+        "login": "LarryRuane",
+        "id": 8321330,
+        "node_id": "MDQ6VXNlcjgzMjEzMzA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/8321330?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/LarryRuane",
+        "html_url": "https://github.com/LarryRuane",
+        "followers_url": "https://api.github.com/users/LarryRuane/followers",
+        "following_url": "https://api.github.com/users/LarryRuane/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/LarryRuane/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/LarryRuane/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/LarryRuane/subscriptions",
+        "organizations_url": "https://api.github.com/users/LarryRuane/orgs",
+        "repos_url": "https://api.github.com/users/LarryRuane/repos",
+        "events_url": "https://api.github.com/users/LarryRuane/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/LarryRuane/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-08T21:50:00Z",
+      "updated_at": "2026-12-08T21:50:00Z",
+      "author_association": "CONTRIBUTOR",
+      "body": "The functional tests almost never trigger spent-coin compaction because regtest chains don't have enough spent coins to reach the threshold (about 1.3M with the default dbcache). `feature_dbcrash.py` is the exception, since it uses a very small dbcache.\n\nSo I ran the functional tests once, including the extended ones, with the threshold temporarily set to 2 (patch below). I used a debug build, which also runs `SanityCheck()` before each flush or sync. All 289 tests that ran passed.\n\n<details>\n<summary>Patch to set the threshold to 2 (ignore any unused variable warnings)</summary>\n\n```diff\ndiff --git a/src/validation.cpp b/src/validation.cpp\n--- a/src/validation.cpp\n+++ b/src/validation.cpp\n@@ -1941,3 +1941,3 @@ void Chainstate::UpdateCompactSpents()\n     constexpr size_t approx_node_size{sizeof(memusage::unordered_node<CoinsCachePair>)};\n-    CoinsTip().ConfigureCompactSpents(&m_coins_views->m_spentsview, std::max<size_t>(1, max_size / 8 / approx_node_size));\n+    CoinsTip().ConfigureCompactSpents(&m_coins_views->m_spentsview, 2);\n }\n```\n\n</details>\n\nTo try it, save the patch as `low.patch`, run `patch -p1 < low.patch`, build, and run `build/test/functional/test_runner.py --extended`. `feature_dbcrash.py` takes about 85 minutes this way in a debug build.",
+      "user": {
+        "login": "LarryRuane",
+        "id": 8321330,
+        "node_id": "MDQ6VXNlcjgzMjEzMzA=",
+        "avatar_url": "https://avatars.githubusercontent.com/u/8321330?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/LarryRuane",
+        "html_url": "https://github.com/LarryRuane",
+        "followers_url": "https://api.github.com/users/LarryRuane/followers",
+        "following_url": "https://api.github.com/users/LarryRuane/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/LarryRuane/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/LarryRuane/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/LarryRuane/subscriptions",
+        "organizations_url": "https://api.github.com/users/LarryRuane/orgs",
+        "repos_url": "https://api.github.com/users/LarryRuane/repos",
+        "events_url": "https://api.github.com/users/LarryRuane/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/LarryRuane/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "html_url": "https://github.com/bitcoin/bitcoin/pull/37038#issuecomment-7532347565",
+      "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/37038"
     }
   ],
   "comments": []
