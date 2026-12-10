@@ -41,19 +41,9 @@
       "patch_url": null
     },
     "body": "Part of the multisig setup work tracked in #35645.\r\n\r\nBefore importing a multisig descriptor received from a coordinator, each participant needs to check that it is the setup they agreed on: a k-of-n where any k cosigners can spend and nothing else can, that their own key is in it, and that they all derived the same first addresses (receive and change). Today nothing in Core reports what a descriptor commits to, so tools had to parse the descriptor string by hand, as the multisig wizard in #36325 (now closed) did.\r\n\r\nThis PR adds that check in three layers:\r\n\r\n1. **Inspection** (commits by w0xlt, with small changes listed below): `GetKeyInfo()`, `GetKeyInventory()` and `GetPolicy()` describe a parsed descriptor's key expressions, where each key is used, and how they combine. `getdescriptorinfo` gains a `verbose` option that returns them as `keys` and `policy`.\r\n2. **Multisig analysis, no wallet:** `AnalyzeDescriptor()` tells whether a descriptor is a recognized k-of-n setup, and if not, why. `getdescriptorinfo verbose` returns it as `analysis`, so it works even with `-disablewallet`.\r\n3. **Wallet part:** `interfaces::Wallet::analyzeDescriptor` (for the GUI) and the `analyzedescriptor` wallet RPC add which keys the wallet holds, whether it can sign, and the first address of each path (receive and change). They accept any descriptor, single-sig included; `analysis.recognized` tells whether it is a recognized k-of-n.\r\n\r\nRecognized setups are `wsh(multi)`/`wsh(sortedmulti)`, and `tr(K,multi_a)`/`tr(K,sortedmulti_a)` with a single leaf, where `K` is the BIP 341 NUMS point or a `musig()` of at least k distinct cosigners. Every cosigner must be an extended key other than the NUMS point, with an unhardened ranged derivation that can derive addresses, no `musig()` participant may need a hardened derivation step, and no two cosigners or participants may be found to be the same key. Anything else is still analyzed and returned, with `recognized: false` and the list of issues: the analysis warns, it never refuses a descriptor.\r\n\r\nExample, run by one of the three cosigners:\r\n\r\n```\r\n$ bitcoin-cli -rpcwallet=alice analyzedescriptor \"wsh(sortedmulti(2,[a1b2c3d4/48h/1h/0h/2h]tpub.../<0;1>/*,...))\"\r\n{\r\n  \"keys\": [\r\n    { \"role\": \"ecdsa\", \"type\": \"bip32\", \"xpub\": \"tpub...\", \"derivation\": \"/0/*\",\r\n      \"origin\": { \"master_fingerprint\": \"a1b2c3d4\", \"path\": \"m/48h/1h/0h/2h\" }, \"wallet\": \"mine\" },\r\n    { ..., \"wallet\": \"not_mine\" },\r\n    { ..., \"wallet\": \"not_mine\" }\r\n  ],\r\n  \"analysis\": { \"recognized\": true, \"shape\": \"wsh_multi\", \"sorted\": true, \"threshold\": 2, \"cosigners\": [0, 1, 2], \"issues\": [] },\r\n  \"can_sign\": true,\r\n  \"first_addresses\": [\"bcrt1q...\", \"bcrt1q...\"],\r\n  \"hasprivatekeys\": false\r\n}\r\n```\r\n\r\nA **locked wallet** is not an error: a cosigner key with a hardened origin path can't be checked without the private key, so it is reported as `\"unknown\"`, and `can_sign` is left out unless another key is already known to be the wallet's. This holds even when the wallet also has that key without its private key (e.g. an imported watch-only copy of its own xpub). `\"unknown\"` only appears when the wallet is locked, so the caller can always ask the user to unlock and retry. Everything else (`analysis`, `first_addresses`) is still returned. Only the candidate private key is decrypted, and none when the key is one of the wallet's HD keys itself.\r\n\r\nA plain public key, as `getaddressinfo` or `createmultisig` use, is matched the same way through its origin: the one in the descriptor, or the one the wallet recorded when it derived the key (read with the new `DescriptorScriptPubKeyMan::GetPubKeyOrigin()`, which needs no private key). A plain public key the wallet has but can't sign for (from an imported watch-only descriptor, or another cosigner's key in a multisig it imported) is `watch_only`. Keys the wallet holds only as `musig()` participants are matched too, although `gethdkeys` doesn't list them. An origin doesn't have to start at a key the wallet holds: if the wallet imported only an account xprv with its master's origin (e.g. `[fp/48h/1h/0h/2h]tprv...`), a key whose origin starts with that one is matched by deriving the rest of the path from the account key.\r\n\r\n#### Commits\r\n\r\n| | Commit | Author |\r\n|---|---|---|\r\n| 1‑4 | key/policy inspection, `getdescriptorinfo verbose` | w0xlt (see changes below) |\r\n| 5 | `script: add AnalyzeDescriptor() for multisig setups` | co-authored with w0xlt |\r\n| 6 | `rpc: move descriptor key JSON helpers to a shared file` | move-only |\r\n| 7 | `rpc: add multisig analysis to getdescriptorinfo verbose` | |\r\n| 8 | `wallet: add analyzeDescriptor to the wallet interface` | co-authored with w0xlt |\r\n| 9 | `wallet, rpc: add analyzedescriptor` | co-authored with w0xlt |\r\n| 10 | `doc: add release note for #36885` | |\r\n\r\n\r\n#### Changes made to the inspection commits (1-4)\r\n\r\nThe inspection commits come from w0xlt's descriptor inspection [branch](https://github.com/bitcoin/bitcoin/compare/master...w0xlt:bitcoin:feature/descriptor-key-inspection-simplified). These changes were made on top, for w0xlt to review and agree with or not (this section will be removed once agreed):\r\n\r\n- *script: expose key expression structure* (was \"expose structured key program data\")\r\n  - Use `m_root_extkey` instead of `*GetRootExtPubKey()`.\r\n  - The derivation test also covers `/0h/*` and `/1/*h`, checking the last-hardened and derived caches.\r\n  - `wide += ')'` instead of `\")\"` in the participant test (clang-tidy `performance-prefer-single-char-overloads`).\r\n- *script: identify descriptor key occurrences*\r\n  - `KeyRole()` is pure virtual; descriptors without key arguments (`addr`, `raw`, `sh`, `wsh`) say so explicitly with `NONFATAL_UNREACHABLE()`.\r\n  - Comment noting that `frame` is invalidated by the following `push_back`.\r\n  - The walletload test mock is reduced to `return {}`.\r\n- *script: expose descriptor policy nodes*\r\n  - The header documents the two forms of the same construct (descriptor function vs Miniscript fragment).\r\n  - `Assert` → `CHECK_NONFATAL`; explicit `static_cast<uint32_t>` for the threshold; `/*value=*/0` named on the `addr()`/`raw()` nodes.\r\n  - The fuzz target checks where each child role may appear (tap leaves only under `tr`, `script` only under `sh`/`wsh`, the Taproot internal key only on `tr`, the output key only on `rawtr`).\r\n- *rpc: add verbose option to getdescriptorinfo*\r\n  - The multipath note moved to the `verbose` argument help; the `policy` help explains both forms.\r\n  - Tests for an origin without a path and for MuSig participant origins.\r\n\r\nOpen question: `script/descriptor_analysis.h` describes and gives no verdict, while `script/descriptor_analyzer.h` gives the verdict; the names are easy to mix up. Rename the first to `script/descriptor_inspection.h`?\r\n\r\n#### Design choices\r\n\r\n- An unrecognized descriptor claims no setup: no threshold, cosigners, sorting or key path. For example `wsh(sortedmulti(2,A,A,C))` is not a 2-of-3, since A alone can spend. Each issue lists the key IDs involved instead.\r\n- The same xpub with different paths in two cosigner slots is a `repeated_key` (so is the same public key with another chain code, ignoring parity), as is an xpub and its own unhardened child xpub (checked by deriving it, whatever the child's chain code or parity), and so are slots linked through a chain of these. BIP 388 allows the same key with disjoint paths in general policies, but in a k-of-n it lets one holder fill two slots.\r\n- A Taproot key path is either `nums` or `musig`. Any other internal key, or a `musig()` of fewer than k distinct cosigners or with an outsider, is `key_path_spendable`: it lets someone spend without k cosigners. A `musig()` participant with a hardened derivation step (the other cosigners couldn't derive the key) is reported as `hardened_derivation` on that participant, and a repeated participant (same root key, or same derived key) as `repeated_key`.\r\n- A cosigner, `musig()` participant or Taproot internal key that can't derive addresses at all (e.g. an xpub claiming the maximum BIP32 depth, or a `musig()` followed by more than 255 derivation steps) is `not_derivable`.\r\n- A cosigner that is the NUMS point, as a key or as an xpub, is `unspendable_key`: no one can sign for it, so a 2-of-2 with it could never be spent.\r\n- For a multipath descriptor every path is analyzed and must be the same setup (`branches_differ` otherwise), and the issues of every path are returned. `keys` and `policy` describe the first path, and `first_addresses` lists index 0 of every path, so participants comparing them also catch a different change path. This is a quick check only: descriptors with the same first addresses and analysis can still differ later (e.g. `multi()` and `sortedmulti()` of the same keys), so to confirm a shared setup, participants compare the descriptors themselves. For `combo()`, that is its first address in `deriveaddresses` (P2PKH).\r\n- `hasprivatekeys` (as in `getdescriptorinfo`) tells whether the descriptor contains private keys: whoever holds it can sign for those keys, so a descriptor received from a coordinator shouldn't have any. It isn't an issue, since importing one's own xprv this way is normal, so `recognized` doesn't look at private keys. Those keys never make a key `mine`.\r\n- `can_sign` means the wallet holds the private key for at least one key of the descriptor, whatever its shape. Whether it is a recognized k-of-n is a separate answer, `analysis.recognized`.\r\n\r\nThe functional test scenarios of #36325 were adapted here. The analysis differs from that wizard in a few places:\r\n\r\n- `wsh(multi(...))` is recognized, with `sorted: false`: it is a valid k-of-n, and requiring `sortedmulti` was the wizard's own policy.\r\n- A `musig()` key path of at least k distinct cosigners is recognized: those cosigners can already spend through the leaf.\r\n- A single-path descriptor (`/0/*`) is recognized; `multipath_expansion` already shows whether it is multipath.\r\n\r\n#### Known limits\r\n\r\n- A child xpub is found through its parent fingerprint and child number, which whoever writes the descriptor controls. One that is hardened, more than one level down, or whose metadata was changed can't be linked to its parent without the private key, so it is not reported as a `repeated_key`. Likewise, only the NUMS point itself is an `unspendable_key`: any other key no one can sign for (e.g. a child of it) looks like a normal key. No check can show that different keys belong to different people: each cosigner should confirm with `analyzedescriptor` that their own key is `mine`.\r\n- An extended key is `mine` only if a descriptor holding it also holds its private key, as in `gethdkeys`. If the wallet holds the private key alone in another descriptor (e.g. imported as a WIF in `pk()`), the key is `watch_only` and `can_sign` is false. That matches what the wallet can do: each descriptor signs with its own keys, and none has both the private key and the chain code.\r\n- A plain public key without an origin is only found if the wallet has already derived it (used addresses and the keypool lookahead), the same range `getaddressinfo` knows about.\r\n- No warning is given when the wallet alone holds enough keys to meet the threshold (e.g. two accounts of one wallet as two cosigners). The per-key `wallet` field shows it: count the keys marked `mine`.\r\n- `can_sign` doesn't count keys held on an external signer, since the wallet doesn't hold their private keys: a hardware-wallet user's own cosigner key shows as `watch_only` or `not_mine`. The wallet can't tell which keys the device holds.\r\n- Cosigners whose origins share a master fingerprint likely come from the same seed, but this isn't reported: the fingerprint is unverified (it can be left out or edited), and one person may hold two keys on purpose. `keys` shows each origin.\r\n\r\nA release note is included (`doc/release-notes-36885.md`).",
-    "labels": [
-      {
-        "id": 955867938,
-        "node_id": "MDU6TGFiZWw5NTU4Njc5Mzg=",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/labels/Needs%20rebase",
-        "name": "Needs rebase",
-        "description": "",
-        "color": "cccccc",
-        "default": false
-      }
-    ],
+    "labels": [],
     "created_at": "2026-11-16T05:48:12Z",
-    "updated_at": "2026-12-10T16:58:10Z",
+    "updated_at": "2026-12-10T17:48:40Z",
     "mergeable": true,
     "mergeable_state": "blocked",
     "merged": false,
@@ -165,7 +155,7 @@
         "forks_count": 0,
         "stargazers_count": 2,
         "watchers_count": 2,
-        "size": 289897,
+        "size": 290086,
         "default_branch": "master",
         "open_issues_count": 0,
         "is_template": false,
@@ -300,11 +290,11 @@
         "homepage": "https://bitcoincore.org/en/download",
         "language": "C++",
         "forks_count": 39877,
-        "stargazers_count": 92306,
-        "watchers_count": 92306,
+        "stargazers_count": 92308,
+        "watchers_count": 92308,
         "size": 335228,
         "default_branch": "master",
-        "open_issues_count": 879,
+        "open_issues_count": 880,
         "is_template": false,
         "topics": [
           "bitcoin",
@@ -323,7 +313,7 @@
         "visibility": "public",
         "pushed_at": "2026-12-10T12:35:40Z",
         "created_at": "2010-12-19T15:16:43Z",
-        "updated_at": "2026-12-10T16:18:10Z",
+        "updated_at": "2026-12-10T17:58:06Z",
         "allow_forking": true,
         "license": {
           "key": "mit",
@@ -354,7 +344,7 @@
     "changed_files": 28,
     "commits": 10,
     "review_comments": 0,
-    "comments": 6
+    "comments": 5
   },
   "events": [
     {
@@ -1761,64 +1751,6 @@
       }
     },
     {
-      "event": "commented",
-      "id": 7570499785,
-      "node_id": "IC_kwDOABII588AAAABwzyoyQ",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/comments/7570499785",
-      "actor": {
-        "login": "DrahtBot",
-        "id": 39886733,
-        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
-        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
-        "gravatar_id": "",
-        "url": "https://api.github.com/users/DrahtBot",
-        "html_url": "https://github.com/DrahtBot",
-        "followers_url": "https://api.github.com/users/DrahtBot/followers",
-        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
-        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
-        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
-        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
-        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
-        "repos_url": "https://api.github.com/users/DrahtBot/repos",
-        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
-        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
-        "type": "User",
-        "site_admin": false,
-        "name": null,
-        "patch_url": null
-      },
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": "2026-12-10T00:26:38Z",
-      "updated_at": "2026-12-10T00:26:38Z",
-      "author_association": "CONTRIBUTOR",
-      "body": "<!--cf906140f33d8803c4a75a2196329ecb-->\n🐙 This pull request conflicts with the target branch and [needs rebase](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md#rebasing-changes).\n",
-      "user": {
-        "login": "DrahtBot",
-        "id": 39886733,
-        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
-        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
-        "gravatar_id": "",
-        "url": "https://api.github.com/users/DrahtBot",
-        "html_url": "https://github.com/DrahtBot",
-        "followers_url": "https://api.github.com/users/DrahtBot/followers",
-        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
-        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
-        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
-        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
-        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
-        "repos_url": "https://api.github.com/users/DrahtBot/repos",
-        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
-        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
-        "type": "User",
-        "site_admin": false,
-        "name": null,
-        "patch_url": null
-      },
-      "html_url": "https://github.com/bitcoin/bitcoin/pull/36885#issuecomment-7570499785",
-      "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/36885"
-    },
-    {
       "event": "committed",
       "id": null,
       "node_id": "C_kwDOABII59oAKDQzN2U4ZTQwOTcwMmM4ZmFmN2YwNzY1OTgwMjk1NTA2ODAyY2ZmMDU",
@@ -2248,6 +2180,41 @@
       "commit_id": "b6301656ef27b1eaa20e45c041e3b3b90fa54224",
       "commit_url": "https://api.github.com/repos/pablomartin4btc/bitcoin/commits/b6301656ef27b1eaa20e45c041e3b3b90fa54224",
       "created_at": "2026-12-10T16:55:02Z"
+    },
+    {
+      "event": "unlabeled",
+      "id": 38922153266,
+      "node_id": "UNLE_lADOABII588AAAABfl52Sc8AAAAJD_DtMg",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/38922153266",
+      "actor": {
+        "login": "DrahtBot",
+        "id": 39886733,
+        "node_id": "MDQ6VXNlcjM5ODg2NzMz",
+        "avatar_url": "https://avatars.githubusercontent.com/u/39886733?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/DrahtBot",
+        "html_url": "https://github.com/DrahtBot",
+        "followers_url": "https://api.github.com/users/DrahtBot/followers",
+        "following_url": "https://api.github.com/users/DrahtBot/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/DrahtBot/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/DrahtBot/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/DrahtBot/subscriptions",
+        "organizations_url": "https://api.github.com/users/DrahtBot/orgs",
+        "repos_url": "https://api.github.com/users/DrahtBot/repos",
+        "events_url": "https://api.github.com/users/DrahtBot/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/DrahtBot/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2026-12-10T17:48:36Z",
+      "label": {
+        "name": "Needs rebase",
+        "color": "cccccc"
+      }
     }
   ],
   "comments": []
