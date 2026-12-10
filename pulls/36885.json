@@ -12,7 +12,7 @@
     "review_comments_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/36885/comments",
     "review_comment_url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/comments%7B/number%7D",
     "comments_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/36885/comments",
-    "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
+    "statuses_url": "https://api.github.com/repos/bitcoin/bitcoin/statuses/b6301656ef27b1eaa20e45c041e3b3b90fa54224",
     "number": 36885,
     "state": "open",
     "locked": false,
@@ -40,7 +40,7 @@
       "name": null,
       "patch_url": null
     },
-    "body": "Part of the multisig setup work tracked in #35645. Based on #35918 (the first 3 commits).\r\n\r\nBefore importing a multisig descriptor received from a coordinator, each participant needs to check that it is the setup they agreed on: a k-of-n where any k cosigners can spend and nothing else can, that their own key is in it, and that they all derived the same first addresses (receive and change). Today nothing in Core reports what a descriptor commits to, so tools had to parse the descriptor string by hand, as the multisig wizard in #36325 (now closed) did.\r\n\r\nThis PR adds that check in three layers:\r\n\r\n1. **Inspection** (commits by w0xlt, with small changes listed below): `GetKeyInfo()`, `GetKeyInventory()` and `GetPolicy()` describe a parsed descriptor's key expressions, where each key is used, and how they combine. `getdescriptorinfo` gains a `verbose` option that returns them as `keys` and `policy`.\r\n2. **Multisig analysis, no wallet:** `AnalyzeDescriptor()` tells whether a descriptor is a recognized k-of-n setup, and if not, why. `getdescriptorinfo verbose` returns it as `analysis`, so it works even with `-disablewallet`.\r\n3. **Wallet part:** `interfaces::Wallet::analyzeDescriptor` (for the GUI) and the `analyzedescriptor` wallet RPC add which keys the wallet holds, whether it can sign, and the first address of each path (receive and change). They accept any descriptor, single-sig included; `analysis.recognized` tells whether it is a recognized k-of-n.\r\n\r\nRecognized setups are `wsh(multi)`/`wsh(sortedmulti)`, and `tr(K,multi_a)`/`tr(K,sortedmulti_a)` with a single leaf, where `K` is the BIP 341 NUMS point or a `musig()` of at least k distinct cosigners. Every cosigner must be an extended key other than the NUMS point, with an unhardened ranged derivation that can derive addresses, no `musig()` participant may need a hardened derivation step, and no two cosigners or participants may be found to be the same key. Anything else is still analyzed and returned, with `recognized: false` and the list of issues: the analysis warns, it never refuses a descriptor.\r\n\r\nExample, run by one of the three cosigners:\r\n\r\n```\r\n$ bitcoin-cli -rpcwallet=alice analyzedescriptor \"wsh(sortedmulti(2,[a1b2c3d4/48h/1h/0h/2h]tpub.../<0;1>/*,...))\"\r\n{\r\n  \"keys\": [\r\n    { \"role\": \"ecdsa\", \"type\": \"bip32\", \"xpub\": \"tpub...\", \"derivation\": \"/0/*\",\r\n      \"origin\": { \"master_fingerprint\": \"a1b2c3d4\", \"path\": \"m/48h/1h/0h/2h\" }, \"wallet\": \"mine\" },\r\n    { ..., \"wallet\": \"not_mine\" },\r\n    { ..., \"wallet\": \"not_mine\" }\r\n  ],\r\n  \"analysis\": { \"recognized\": true, \"shape\": \"wsh_multi\", \"sorted\": true, \"threshold\": 2, \"cosigners\": [0, 1, 2], \"issues\": [] },\r\n  \"can_sign\": true,\r\n  \"first_addresses\": [\"bcrt1q...\", \"bcrt1q...\"],\r\n  \"hasprivatekeys\": false\r\n}\r\n```\r\n\r\nA **locked wallet** is not an error: a cosigner key with a hardened origin path can't be checked without the private key, so it is reported as `\"unknown\"`, and `can_sign` is left out unless another key is already known to be the wallet's. This holds even when the wallet also has that key without its private key (e.g. an imported watch-only copy of its own xpub). `\"unknown\"` only appears when the wallet is locked, so the caller can always ask the user to unlock and retry. Everything else (`analysis`, `first_addresses`) is still returned. Only the candidate private key is decrypted, and none when the key is one of the wallet's HD keys itself.\r\n\r\nA plain public key, as `getaddressinfo` or `createmultisig` use, is matched the same way through its origin: the one in the descriptor, or the one the wallet recorded when it derived the key (read with the new `DescriptorScriptPubKeyMan::GetPubKeyOrigin()`, which needs no private key). A plain public key the wallet has but can't sign for (from an imported watch-only descriptor, or another cosigner's key in a multisig it imported) is `watch_only`. Keys the wallet holds only as `musig()` participants are matched too, although `gethdkeys` doesn't list them. An origin doesn't have to start at a key the wallet holds: if the wallet imported only an account xprv with its master's origin (e.g. `[fp/48h/1h/0h/2h]tprv...`), a key whose origin starts with that one is matched by deriving the rest of the path from the account key.\r\n\r\n#### Commits\r\n\r\n| | Commit | Author |\r\n|---|---|---|\r\n| 1‑3 | #35918 | pseudoramdom |\r\n| 4‑7 | key/policy inspection, `getdescriptorinfo verbose` | w0xlt (see changes below) |\r\n| 8 | `script: add AnalyzeDescriptor() for multisig setups` | co-authored with w0xlt |\r\n| 9 | `rpc: move descriptor key JSON helpers to a shared file` | move-only |\r\n| 10 | `rpc: add multisig analysis to getdescriptorinfo verbose` | |\r\n| 11 | `wallet: add analyzeDescriptor to the wallet interface` | co-authored with w0xlt |\r\n| 12 | `wallet, rpc: add analyzedescriptor` | co-authored with w0xlt |\r\n| 13 | `doc: add release note for #36885` | |\r\n\r\n#### Changes made to the inspection commits (4-7)\r\n\r\nThe inspection commits come from w0xlt's descriptor inspection [branch](https://github.com/bitcoin/bitcoin/compare/master...w0xlt:bitcoin:feature/descriptor-key-inspection-simplified). These changes were made on top, for w0xlt to review and agree with or not (this section will be removed once agreed):\r\n\r\n- *script: expose key expression structure* (was \"expose structured key program data\")\r\n  - Use `m_root_extkey` instead of `*GetRootExtPubKey()`.\r\n  - The derivation test also covers `/0h/*` and `/1/*h`, checking the last-hardened and derived caches.\r\n  - `wide += ')'` instead of `\")\"` in the participant test (clang-tidy `performance-prefer-single-char-overloads`).\r\n- *script: identify descriptor key occurrences*\r\n  - `KeyRole()` is pure virtual; descriptors without key arguments (`addr`, `raw`, `sh`, `wsh`) say so explicitly with `NONFATAL_UNREACHABLE()`.\r\n  - Comment noting that `frame` is invalidated by the following `push_back`.\r\n  - The walletload test mock is reduced to `return {}`.\r\n- *script: expose descriptor policy nodes*\r\n  - The header documents the two forms of the same construct (descriptor function vs Miniscript fragment).\r\n  - `Assert` → `CHECK_NONFATAL`; explicit `static_cast<uint32_t>` for the threshold; `/*value=*/0` named on the `addr()`/`raw()` nodes.\r\n  - The fuzz target checks where each child role may appear (tap leaves only under `tr`, `script` only under `sh`/`wsh`, the Taproot internal key only on `tr`, the output key only on `rawtr`).\r\n- *rpc: add verbose option to getdescriptorinfo*\r\n  - The multipath note moved to the `verbose` argument help; the `policy` help explains both forms.\r\n  - Tests for an origin without a path and for MuSig participant origins.\r\n\r\nOpen question: `script/descriptor_analysis.h` describes and gives no verdict, while `script/descriptor_analyzer.h` gives the verdict; the names are easy to mix up. Rename the first to `script/descriptor_inspection.h`?\r\n\r\n#### Design choices\r\n\r\n- An unrecognized descriptor claims no setup: no threshold, cosigners, sorting or key path. For example `wsh(sortedmulti(2,A,A,C))` is not a 2-of-3, since A alone can spend. Each issue lists the key IDs involved instead.\r\n- The same xpub with different paths in two cosigner slots is a `repeated_key` (so is the same public key with another chain code, ignoring parity), as is an xpub and its own unhardened child xpub (checked by deriving it, whatever the child's chain code or parity), and so are slots linked through a chain of these. BIP 388 allows the same key with disjoint paths in general policies, but in a k-of-n it lets one holder fill two slots.\r\n- A Taproot key path is either `nums` or `musig`. Any other internal key, or a `musig()` of fewer than k distinct cosigners or with an outsider, is `key_path_spendable`: it lets someone spend without k cosigners. A `musig()` participant with a hardened derivation step (the other cosigners couldn't derive the key) is reported as `hardened_derivation` on that participant, and a repeated participant (same root key, or same derived key) as `repeated_key`.\r\n- A cosigner, `musig()` participant or Taproot internal key that can't derive addresses at all (e.g. an xpub claiming the maximum BIP32 depth, or a `musig()` followed by more than 255 derivation steps) is `not_derivable`.\r\n- A cosigner that is the NUMS point, as a key or as an xpub, is `unspendable_key`: no one can sign for it, so a 2-of-2 with it could never be spent.\r\n- For a multipath descriptor every path is analyzed and must be the same setup (`branches_differ` otherwise), and the issues of every path are returned. `keys` and `policy` describe the first path, and `first_addresses` lists index 0 of every path, so participants comparing them also catch a different change path. This is a quick check only: descriptors with the same first addresses and analysis can still differ later (e.g. `multi()` and `sortedmulti()` of the same keys), so to confirm a shared setup, participants compare the descriptors themselves. For `combo()`, that is its first address in `deriveaddresses` (P2PKH).\r\n- `hasprivatekeys` (as in `getdescriptorinfo`) tells whether the descriptor contains private keys: whoever holds it can sign for those keys, so a descriptor received from a coordinator shouldn't have any. It isn't an issue, since importing one's own xprv this way is normal, so `recognized` doesn't look at private keys. Those keys never make a key `mine`.\r\n- `can_sign` means the wallet holds the private key for at least one key of the descriptor, whatever its shape. Whether it is a recognized k-of-n is a separate answer, `analysis.recognized`.\r\n\r\nThe functional test scenarios of #36325 were adapted here. The analysis differs from that wizard in a few places:\r\n\r\n- `wsh(multi(...))` is recognized, with `sorted: false`: it is a valid k-of-n, and requiring `sortedmulti` was the wizard's own policy.\r\n- A `musig()` key path of at least k distinct cosigners is recognized: those cosigners can already spend through the leaf.\r\n- A single-path descriptor (`/0/*`) is recognized; `multipath_expansion` already shows whether it is multipath.\r\n\r\n#### Known limits\r\n\r\n- A child xpub is found through its parent fingerprint and child number, which whoever writes the descriptor controls. One that is hardened, more than one level down, or whose metadata was changed can't be linked to its parent without the private key, so it is not reported as a `repeated_key`. Likewise, only the NUMS point itself is an `unspendable_key`: any other key no one can sign for (e.g. a child of it) looks like a normal key. No check can show that different keys belong to different people: each cosigner should confirm with `analyzedescriptor` that their own key is `mine`.\r\n- An extended key is `mine` only if a descriptor holding it also holds its private key, as in `gethdkeys`. If the wallet holds the private key alone in another descriptor (e.g. imported as a WIF in `pk()`), the key is `watch_only` and `can_sign` is false. That matches what the wallet can do: each descriptor signs with its own keys, and none has both the private key and the chain code.\r\n- A plain public key without an origin is only found if the wallet has already derived it (used addresses and the keypool lookahead), the same range `getaddressinfo` knows about.\r\n- No warning is given when the wallet alone holds enough keys to meet the threshold (e.g. two accounts of one wallet as two cosigners). The per-key `wallet` field shows it: count the keys marked `mine`.\r\n- `can_sign` doesn't count keys held on an external signer, since the wallet doesn't hold their private keys: a hardware-wallet user's own cosigner key shows as `watch_only` or `not_mine`. The wallet can't tell which keys the device holds.\r\n- Cosigners whose origins share a master fingerprint likely come from the same seed, but this isn't reported: the fingerprint is unverified (it can be left out or edited), and one person may hold two keys on purpose. `keys` shows each origin.\r\n\r\nA release note is included (`doc/release-notes-36885.md`).",
+    "body": "Part of the multisig setup work tracked in #35645.\r\n\r\nBefore importing a multisig descriptor received from a coordinator, each participant needs to check that it is the setup they agreed on: a k-of-n where any k cosigners can spend and nothing else can, that their own key is in it, and that they all derived the same first addresses (receive and change). Today nothing in Core reports what a descriptor commits to, so tools had to parse the descriptor string by hand, as the multisig wizard in #36325 (now closed) did.\r\n\r\nThis PR adds that check in three layers:\r\n\r\n1. **Inspection** (commits by w0xlt, with small changes listed below): `GetKeyInfo()`, `GetKeyInventory()` and `GetPolicy()` describe a parsed descriptor's key expressions, where each key is used, and how they combine. `getdescriptorinfo` gains a `verbose` option that returns them as `keys` and `policy`.\r\n2. **Multisig analysis, no wallet:** `AnalyzeDescriptor()` tells whether a descriptor is a recognized k-of-n setup, and if not, why. `getdescriptorinfo verbose` returns it as `analysis`, so it works even with `-disablewallet`.\r\n3. **Wallet part:** `interfaces::Wallet::analyzeDescriptor` (for the GUI) and the `analyzedescriptor` wallet RPC add which keys the wallet holds, whether it can sign, and the first address of each path (receive and change). They accept any descriptor, single-sig included; `analysis.recognized` tells whether it is a recognized k-of-n.\r\n\r\nRecognized setups are `wsh(multi)`/`wsh(sortedmulti)`, and `tr(K,multi_a)`/`tr(K,sortedmulti_a)` with a single leaf, where `K` is the BIP 341 NUMS point or a `musig()` of at least k distinct cosigners. Every cosigner must be an extended key other than the NUMS point, with an unhardened ranged derivation that can derive addresses, no `musig()` participant may need a hardened derivation step, and no two cosigners or participants may be found to be the same key. Anything else is still analyzed and returned, with `recognized: false` and the list of issues: the analysis warns, it never refuses a descriptor.\r\n\r\nExample, run by one of the three cosigners:\r\n\r\n```\r\n$ bitcoin-cli -rpcwallet=alice analyzedescriptor \"wsh(sortedmulti(2,[a1b2c3d4/48h/1h/0h/2h]tpub.../<0;1>/*,...))\"\r\n{\r\n  \"keys\": [\r\n    { \"role\": \"ecdsa\", \"type\": \"bip32\", \"xpub\": \"tpub...\", \"derivation\": \"/0/*\",\r\n      \"origin\": { \"master_fingerprint\": \"a1b2c3d4\", \"path\": \"m/48h/1h/0h/2h\" }, \"wallet\": \"mine\" },\r\n    { ..., \"wallet\": \"not_mine\" },\r\n    { ..., \"wallet\": \"not_mine\" }\r\n  ],\r\n  \"analysis\": { \"recognized\": true, \"shape\": \"wsh_multi\", \"sorted\": true, \"threshold\": 2, \"cosigners\": [0, 1, 2], \"issues\": [] },\r\n  \"can_sign\": true,\r\n  \"first_addresses\": [\"bcrt1q...\", \"bcrt1q...\"],\r\n  \"hasprivatekeys\": false\r\n}\r\n```\r\n\r\nA **locked wallet** is not an error: a cosigner key with a hardened origin path can't be checked without the private key, so it is reported as `\"unknown\"`, and `can_sign` is left out unless another key is already known to be the wallet's. This holds even when the wallet also has that key without its private key (e.g. an imported watch-only copy of its own xpub). `\"unknown\"` only appears when the wallet is locked, so the caller can always ask the user to unlock and retry. Everything else (`analysis`, `first_addresses`) is still returned. Only the candidate private key is decrypted, and none when the key is one of the wallet's HD keys itself.\r\n\r\nA plain public key, as `getaddressinfo` or `createmultisig` use, is matched the same way through its origin: the one in the descriptor, or the one the wallet recorded when it derived the key (read with the new `DescriptorScriptPubKeyMan::GetPubKeyOrigin()`, which needs no private key). A plain public key the wallet has but can't sign for (from an imported watch-only descriptor, or another cosigner's key in a multisig it imported) is `watch_only`. Keys the wallet holds only as `musig()` participants are matched too, although `gethdkeys` doesn't list them. An origin doesn't have to start at a key the wallet holds: if the wallet imported only an account xprv with its master's origin (e.g. `[fp/48h/1h/0h/2h]tprv...`), a key whose origin starts with that one is matched by deriving the rest of the path from the account key.\r\n\r\n#### Commits\r\n\r\n| | Commit | Author |\r\n|---|---|---|\r\n| 1‑4 | key/policy inspection, `getdescriptorinfo verbose` | w0xlt (see changes below) |\r\n| 5 | `script: add AnalyzeDescriptor() for multisig setups` | co-authored with w0xlt |\r\n| 6 | `rpc: move descriptor key JSON helpers to a shared file` | move-only |\r\n| 7 | `rpc: add multisig analysis to getdescriptorinfo verbose` | |\r\n| 8 | `wallet: add analyzeDescriptor to the wallet interface` | co-authored with w0xlt |\r\n| 9 | `wallet, rpc: add analyzedescriptor` | co-authored with w0xlt |\r\n| 10 | `doc: add release note for #36885` | |\r\n\r\n\r\n#### Changes made to the inspection commits (1-4)\r\n\r\nThe inspection commits come from w0xlt's descriptor inspection [branch](https://github.com/bitcoin/bitcoin/compare/master...w0xlt:bitcoin:feature/descriptor-key-inspection-simplified). These changes were made on top, for w0xlt to review and agree with or not (this section will be removed once agreed):\r\n\r\n- *script: expose key expression structure* (was \"expose structured key program data\")\r\n  - Use `m_root_extkey` instead of `*GetRootExtPubKey()`.\r\n  - The derivation test also covers `/0h/*` and `/1/*h`, checking the last-hardened and derived caches.\r\n  - `wide += ')'` instead of `\")\"` in the participant test (clang-tidy `performance-prefer-single-char-overloads`).\r\n- *script: identify descriptor key occurrences*\r\n  - `KeyRole()` is pure virtual; descriptors without key arguments (`addr`, `raw`, `sh`, `wsh`) say so explicitly with `NONFATAL_UNREACHABLE()`.\r\n  - Comment noting that `frame` is invalidated by the following `push_back`.\r\n  - The walletload test mock is reduced to `return {}`.\r\n- *script: expose descriptor policy nodes*\r\n  - The header documents the two forms of the same construct (descriptor function vs Miniscript fragment).\r\n  - `Assert` → `CHECK_NONFATAL`; explicit `static_cast<uint32_t>` for the threshold; `/*value=*/0` named on the `addr()`/`raw()` nodes.\r\n  - The fuzz target checks where each child role may appear (tap leaves only under `tr`, `script` only under `sh`/`wsh`, the Taproot internal key only on `tr`, the output key only on `rawtr`).\r\n- *rpc: add verbose option to getdescriptorinfo*\r\n  - The multipath note moved to the `verbose` argument help; the `policy` help explains both forms.\r\n  - Tests for an origin without a path and for MuSig participant origins.\r\n\r\nOpen question: `script/descriptor_analysis.h` describes and gives no verdict, while `script/descriptor_analyzer.h` gives the verdict; the names are easy to mix up. Rename the first to `script/descriptor_inspection.h`?\r\n\r\n#### Design choices\r\n\r\n- An unrecognized descriptor claims no setup: no threshold, cosigners, sorting or key path. For example `wsh(sortedmulti(2,A,A,C))` is not a 2-of-3, since A alone can spend. Each issue lists the key IDs involved instead.\r\n- The same xpub with different paths in two cosigner slots is a `repeated_key` (so is the same public key with another chain code, ignoring parity), as is an xpub and its own unhardened child xpub (checked by deriving it, whatever the child's chain code or parity), and so are slots linked through a chain of these. BIP 388 allows the same key with disjoint paths in general policies, but in a k-of-n it lets one holder fill two slots.\r\n- A Taproot key path is either `nums` or `musig`. Any other internal key, or a `musig()` of fewer than k distinct cosigners or with an outsider, is `key_path_spendable`: it lets someone spend without k cosigners. A `musig()` participant with a hardened derivation step (the other cosigners couldn't derive the key) is reported as `hardened_derivation` on that participant, and a repeated participant (same root key, or same derived key) as `repeated_key`.\r\n- A cosigner, `musig()` participant or Taproot internal key that can't derive addresses at all (e.g. an xpub claiming the maximum BIP32 depth, or a `musig()` followed by more than 255 derivation steps) is `not_derivable`.\r\n- A cosigner that is the NUMS point, as a key or as an xpub, is `unspendable_key`: no one can sign for it, so a 2-of-2 with it could never be spent.\r\n- For a multipath descriptor every path is analyzed and must be the same setup (`branches_differ` otherwise), and the issues of every path are returned. `keys` and `policy` describe the first path, and `first_addresses` lists index 0 of every path, so participants comparing them also catch a different change path. This is a quick check only: descriptors with the same first addresses and analysis can still differ later (e.g. `multi()` and `sortedmulti()` of the same keys), so to confirm a shared setup, participants compare the descriptors themselves. For `combo()`, that is its first address in `deriveaddresses` (P2PKH).\r\n- `hasprivatekeys` (as in `getdescriptorinfo`) tells whether the descriptor contains private keys: whoever holds it can sign for those keys, so a descriptor received from a coordinator shouldn't have any. It isn't an issue, since importing one's own xprv this way is normal, so `recognized` doesn't look at private keys. Those keys never make a key `mine`.\r\n- `can_sign` means the wallet holds the private key for at least one key of the descriptor, whatever its shape. Whether it is a recognized k-of-n is a separate answer, `analysis.recognized`.\r\n\r\nThe functional test scenarios of #36325 were adapted here. The analysis differs from that wizard in a few places:\r\n\r\n- `wsh(multi(...))` is recognized, with `sorted: false`: it is a valid k-of-n, and requiring `sortedmulti` was the wizard's own policy.\r\n- A `musig()` key path of at least k distinct cosigners is recognized: those cosigners can already spend through the leaf.\r\n- A single-path descriptor (`/0/*`) is recognized; `multipath_expansion` already shows whether it is multipath.\r\n\r\n#### Known limits\r\n\r\n- A child xpub is found through its parent fingerprint and child number, which whoever writes the descriptor controls. One that is hardened, more than one level down, or whose metadata was changed can't be linked to its parent without the private key, so it is not reported as a `repeated_key`. Likewise, only the NUMS point itself is an `unspendable_key`: any other key no one can sign for (e.g. a child of it) looks like a normal key. No check can show that different keys belong to different people: each cosigner should confirm with `analyzedescriptor` that their own key is `mine`.\r\n- An extended key is `mine` only if a descriptor holding it also holds its private key, as in `gethdkeys`. If the wallet holds the private key alone in another descriptor (e.g. imported as a WIF in `pk()`), the key is `watch_only` and `can_sign` is false. That matches what the wallet can do: each descriptor signs with its own keys, and none has both the private key and the chain code.\r\n- A plain public key without an origin is only found if the wallet has already derived it (used addresses and the keypool lookahead), the same range `getaddressinfo` knows about.\r\n- No warning is given when the wallet alone holds enough keys to meet the threshold (e.g. two accounts of one wallet as two cosigners). The per-key `wallet` field shows it: count the keys marked `mine`.\r\n- `can_sign` doesn't count keys held on an external signer, since the wallet doesn't hold their private keys: a hardware-wallet user's own cosigner key shows as `watch_only` or `not_mine`. The wallet can't tell which keys the device holds.\r\n- Cosigners whose origins share a master fingerprint likely come from the same seed, but this isn't reported: the fingerprint is unverified (it can be left out or edited), and one person may hold two keys on purpose. `keys` shows each origin.\r\n\r\nA release note is included (`doc/release-notes-36885.md`).",
     "labels": [
       {
         "id": 955867938,
@@ -53,18 +53,19 @@
       }
     ],
     "created_at": "2026-11-16T05:48:12Z",
-    "updated_at": "2026-12-10T00:26:39Z",
-    "mergeable": false,
-    "mergeable_state": "dirty",
+    "updated_at": "2026-12-10T16:58:10Z",
+    "mergeable": true,
+    "mergeable_state": "blocked",
     "merged": false,
+    "merge_commit_sha": "49d6632f247fa80b8064da93ab4f9a9d0619baae",
     "assignees": [],
     "requested_reviewers": [],
     "requested_teams": [],
-    "rebaseable": false,
+    "rebaseable": true,
     "head": {
       "label": "pablomartin4btc:analyze-descriptor",
       "ref": "analyze-descriptor",
-      "sha": "be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
+      "sha": "b6301656ef27b1eaa20e45c041e3b3b90fa54224",
       "user": {
         "login": "pablomartin4btc",
         "id": 110166421,
@@ -177,7 +178,7 @@
         "archived": false,
         "disabled": false,
         "visibility": "public",
-        "pushed_at": "2026-12-08T16:38:05Z",
+        "pushed_at": "2026-12-10T16:55:00Z",
         "created_at": "2022-07-29T15:13:24Z",
         "updated_at": "2026-11-04T21:43:07Z",
         "allow_forking": true,
@@ -201,7 +202,7 @@
     "base": {
       "label": "bitcoin:master",
       "ref": "master",
-      "sha": "dd96035e031edf56fcf66a09d443f257a346af1f",
+      "sha": "01b7115f2e2204185d8b4fa83c79b558848c7d7b",
       "user": {
         "login": "bitcoin",
         "id": 528860,
@@ -298,12 +299,12 @@
         "svn_url": "https://github.com/bitcoin/bitcoin",
         "homepage": "https://bitcoincore.org/en/download",
         "language": "C++",
-        "forks_count": 39868,
-        "stargazers_count": 92275,
-        "watchers_count": 92275,
-        "size": 335125,
+        "forks_count": 39877,
+        "stargazers_count": 92306,
+        "watchers_count": 92306,
+        "size": 335228,
         "default_branch": "master",
-        "open_issues_count": 878,
+        "open_issues_count": 879,
         "is_template": false,
         "topics": [
           "bitcoin",
@@ -320,9 +321,9 @@
         "archived": false,
         "disabled": false,
         "visibility": "public",
-        "pushed_at": "2026-12-09T23:45:43Z",
+        "pushed_at": "2026-12-10T12:35:40Z",
         "created_at": "2010-12-19T15:16:43Z",
-        "updated_at": "2026-12-10T00:36:08Z",
+        "updated_at": "2026-12-10T16:18:10Z",
         "allow_forking": true,
         "license": {
           "key": "mit",
@@ -348,10 +349,10 @@
     },
     "author_association": "MEMBER",
     "draft": false,
-    "additions": 4416,
-    "deletions": 104,
+    "additions": 4101,
+    "deletions": 9,
     "changed_files": 28,
-    "commits": 13,
+    "commits": 10,
     "review_comments": 0,
     "comments": 6
   },
@@ -888,206 +889,6 @@
       }
     },
     {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDA0YzVhMTQ2MTk2MzcwM2Q2NmViMmViNjQ5ZDJmZDkwZmI0YmE0ZDQ",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/04c5a1461963703d66eb2eb649d2fd90fb4ba4d4",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/04c5a1461963703d66eb2eb649d2fd90fb4ba4d4",
-      "tree": {
-        "sha": "10463779381081c4df71e9170a7044e7edc07ba9",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/10463779381081c4df71e9170a7044e7edc07ba9"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/3e4c803da8b5b63eda5791be869cff4bc18f1c2c",
-          "sha": "3e4c803da8b5b63eda5791be869cff4bc18f1c2c",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/3e4c803da8b5b63eda5791be869cff4bc18f1c2c"
-        }
-      ],
-      "message": "descriptor: Reject trailing text after musig()\n\nThe musig() parser split the input at the closing parenthesis without\nvalidating the remaining text. This allowed unexpected characters after\nthe expression to be ignored.\nAdd a requirement for nonempty char after musig() to begin with '/'.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-25T05:40:06Z"
-      },
-      "author": {
-        "name": "pseudoramdom",
-        "email": "hello@pseudoramdom.mailer.me",
-        "date": "2026-08-05T16:50:55Z"
-      },
-      "sha": "04c5a1461963703d66eb2eb649d2fd90fb4ba4d4"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGY1OTRjOWQwOGZlZWVkZWMxMTQ2YWNlNjhmMzUxM2YyMTVhMzZmYzE",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/f594c9d08feeedec1146ace68f3513f215a36fc1",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/f594c9d08feeedec1146ace68f3513f215a36fc1",
-      "tree": {
-        "sha": "7a00fe9774e37ac94906b500623992acda9b0562",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/7a00fe9774e37ac94906b500623992acda9b0562"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/04c5a1461963703d66eb2eb649d2fd90fb4ba4d4",
-          "sha": "04c5a1461963703d66eb2eb649d2fd90fb4ba4d4",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/04c5a1461963703d66eb2eb649d2fd90fb4ba4d4"
-        }
-      ],
-      "message": "descriptor: move PubkeyProvider to descriptor.h\n\nExpose the abstract interface by moving to descriptor.h to allow other\nmodules to consume parsed key expressions.\n\nMostly move-only. `HavePrivateKeys()` and `DetermineApostropheUse()`\nnow have their impl in descriptor.cpp.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-25T05:40:06Z"
-      },
-      "author": {
-        "name": "pseudoramdom",
-        "email": "hello@pseudoramdom.mailer.me",
-        "date": "2026-08-05T19:28:42Z"
-      },
-      "sha": "f594c9d08feeedec1146ace68f3513f215a36fc1"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGQzYWRkZjhiYTk2ZjMzZDMzOWYxOWJjZWY5OTVhYmM5ZDgwYTc1NTk",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d3addf8ba96f33d339f19bcef995abc9d80a7559",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/d3addf8ba96f33d339f19bcef995abc9d80a7559",
-      "tree": {
-        "sha": "095c944cb9548d4713c6d700eedb768acf888fa9",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/095c944cb9548d4713c6d700eedb768acf888fa9"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/f594c9d08feeedec1146ace68f3513f215a36fc1",
-          "sha": "f594c9d08feeedec1146ace68f3513f215a36fc1",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/f594c9d08feeedec1146ace68f3513f215a36fc1"
-        }
-      ],
-      "message": "descriptor: Add public ParsePubkey overload\n\nAdd an overload for parsing standalone key expressions using P2TR key\nrules.\nAlso, expose explicitly provided origin information through GetOriginInfo(),\nallowing callers to inspect the fingerprint and derivation path without\nre-parsing the expression.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-25T05:40:06Z"
-      },
-      "author": {
-        "name": "pseudoramdom",
-        "email": "hello@pseudoramdom.mailer.me",
-        "date": "2026-08-05T19:35:03Z"
-      },
-      "sha": "d3addf8ba96f33d339f19bcef995abc9d80a7559"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDk5MjkyZThkZDQ2ZGNhNjY2YmJhODNkOTEyM2Q5NzJkZWZlZmNlYzA",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/99292e8dd46dca666bba83d9123d972defefcec0",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/99292e8dd46dca666bba83d9123d972defefcec0",
-      "tree": {
-        "sha": "63ade1b4544081322a7e52f28f23680d0af1213b",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/63ade1b4544081322a7e52f28f23680d0af1213b"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/d3addf8ba96f33d339f19bcef995abc9d80a7559",
-          "sha": "d3addf8ba96f33d339f19bcef995abc9d80a7559",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/d3addf8ba96f33d339f19bcef995abc9d80a7559"
-        }
-      ],
-      "message": "script: expose key expression structure\n\nInspect parsed key expressions through the PubkeyProvider interface\nwithout serialization, derivation, or key access.\n\nReturn owned constant, BIP32, and MuSig records with numeric paths,\nwildcards, and explicit origins. Report x-only constant keys in their\neven form, as their serialization does, so a private key and its\npublic form inspect the same. Preserve participant order and\nmultiplicity using result-local links independent of cache indices.\nThe result is linear in the size of the key expression.\n\nTest public/private inputs, hardened aliases, multipath branches,\nparticipant and aggregate derivation, ownership of results, deep paths\nand wide participant lists, and unchanged cached and uncached\nderivation.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-25T05:40:06Z"
-      },
-      "author": {
-        "name": "w0xlt",
-        "email": "94266259+w0xlt@users.noreply.github.com",
-        "date": "2026-10-20T12:26:21Z"
-      },
-      "sha": "99292e8dd46dca666bba83d9123d972defefcec0"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDU2YWIyZjQ3NzkwNjg0YTM2NWVlN2QxZjdiNWExMjFmNWIxNGMxYjg",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/56ab2f47790684a365ee7d1f7b5a121f5b14c1b8",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/56ab2f47790684a365ee7d1f7b5a121f5b14c1b8",
-      "tree": {
-        "sha": "39de3d0764e455428844cbdcf5e711e7e814c44c",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/39de3d0764e455428844cbdcf5e711e7e814c44c"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/99292e8dd46dca666bba83d9123d972defefcec0",
-          "sha": "99292e8dd46dca666bba83d9123d972defefcec0",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/99292e8dd46dca666bba83d9123d972defefcec0"
-        }
-      ],
-      "message": "script: identify descriptor key occurrences\n\nExpose an inventory of public key expressions on parsed and inferred\ndescriptors. Give each occurrence a result-local ID so repeated keys\nand providers sharing cache indices remain distinct. Remap MuSig\nparticipant links into the complete inventory.\n\nRecord signing roles from descriptor context, including compressed\nTaproot keys and full-key MuSig participants. Reuse provider inspection\nwithout expansion, private-key access, or subtree serialization. The\ntraversal is iterative and the inventory is linear in the descriptor.\n\nTest parsed, inferred, and multipath-cloned descriptors, role\nboundaries, duplicates, participant links, owned public results, opaque\nforms, and large policies. Check inventory integrity throughout the\nexisting descriptor fixtures, and check that each fixture's private\nform, public form, and re-parsed public serialization have equal\ninventories.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-25T05:40:06Z"
-      },
-      "author": {
-        "name": "w0xlt",
-        "email": "94266259+w0xlt@users.noreply.github.com",
-        "date": "2026-10-20T12:28:48Z"
-      },
-      "sha": "56ab2f47790684a365ee7d1f7b5a121f5b14c1b8"
-    },
-    {
       "event": "referenced",
       "id": 37217946433,
       "node_id": "REFE_lADOABII588AAAABfl52Sc8AAAAIqlzLQQ",
@@ -1464,86 +1265,6 @@
       "created_at": "2026-11-26T03:45:03Z"
     },
     {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDI2ZTE0ZDFiZmExOTk5ZmFlNDI3YzhmNmJhOWE1YzAyMzk1MTliZWI",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/26e14d1bfa1999fae427c8f6ba9a5c0239519beb",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/26e14d1bfa1999fae427c8f6ba9a5c0239519beb",
-      "tree": {
-        "sha": "28d5ed9feeded55f97f55d7f01d60fac22915fc4",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/28d5ed9feeded55f97f55d7f01d60fac22915fc4"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/56ab2f47790684a365ee7d1f7b5a121f5b14c1b8",
-          "sha": "56ab2f47790684a365ee7d1f7b5a121f5b14c1b8",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/56ab2f47790684a365ee7d1f7b5a121f5b14c1b8"
-        }
-      ],
-      "message": "script: expose descriptor policy nodes\n\nExpose an owned policy tree with typed descriptor and Miniscript\noperators, local values and data, explicit child roles, and references\nto the public key occurrence inventory. Preserve Taproot leaf order and\ndepths, and keep raw scripts and addresses explicitly opaque.\n\nBuild key occurrences and policy nodes in one iterative traversal\nwithout serializing subtrees, so the result is linear in the\ndescriptor and each key argument's occurrence ID is known when its\npolicy node is created. The key inventory becomes the policy's key\nlist. Map Miniscript operands through provider-local indices so\ninferred and cloned descriptors retain their correct key references.\n\nCover structure, thresholds, hashes, opaque forms, reference integrity,\nand exact node counts. Check linear retained structure for 3,200 nested\ntimelocks and 1,024 Taproot leaves, and exercise parsed and inferred\npolicies, including MuSig participant links, in the descriptor fuzz\ntargets.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-26T04:55:39Z"
-      },
-      "author": {
-        "name": "w0xlt",
-        "email": "94266259+w0xlt@users.noreply.github.com",
-        "date": "2026-10-20T12:01:52Z"
-      },
-      "sha": "26e14d1bfa1999fae427c8f6ba9a5c0239519beb"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGM4YjRmZWFjOWNlNjIxMTJkYjM0Y2JmNmU4MTRmZDg3OTEzMGIwZWI",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/c8b4feac9ce62112db34cbf6e814fd879130b0eb",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/c8b4feac9ce62112db34cbf6e814fd879130b0eb",
-      "tree": {
-        "sha": "8a50d5a885b4b667a8733dbc7f8f8f033212be15",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/8a50d5a885b4b667a8733dbc7f8f8f033212be15"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/26e14d1bfa1999fae427c8f6ba9a5c0239519beb",
-          "sha": "26e14d1bfa1999fae427c8f6ba9a5c0239519beb",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/26e14d1bfa1999fae427c8f6ba9a5c0239519beb"
-        }
-      ],
-      "message": "rpc: add verbose option to getdescriptorinfo\n\nWith verbose=true, getdescriptorinfo also returns the descriptor's key\noccurrences and policy structure, built from Descriptor::GetPolicy().\n\nBoth are flat arrays whose indices are the IDs used within the result,\nso deep policies do not become deeply nested JSON. Keys report their\nrole, public key material, derivation, and origin. Private keys in the\ninput are reported by their public form. Policy nodes name their\ndescriptor function or Miniscript fragment, and each child edge states\nits role in the parent, or its depth for a Taproot leaf.\n\nMark the new fields as experimental, since their names form a new\ninterface. Test the output for wsh, Taproot with MuSig, each child\nrole, hashes, sorted multisig, opaque scripts, private keys, and\nmultipath descriptors.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-26T04:55:39Z"
-      },
-      "author": {
-        "name": "w0xlt",
-        "email": "94266259+w0xlt@users.noreply.github.com",
-        "date": "2026-10-21T19:41:41Z"
-      },
-      "sha": "c8b4feac9ce62112db34cbf6e814fd879130b0eb"
-    },
-    {
       "event": "referenced",
       "id": 37331811061,
       "node_id": "REFE_lADOABII588AAAABfl52Sc8AAAAIsSY69Q",
@@ -1854,244 +1575,35 @@
       "created_at": "2026-11-27T06:17:32Z"
     },
     {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGM3MzRhNDQ1YmJmNDE4Y2VhM2E1M2JjNTZiY2EzMGMzNDgyZjMwZjQ",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/c734a445bbf418cea3a53bc56bca30c3482f30f4",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/c734a445bbf418cea3a53bc56bca30c3482f30f4",
-      "tree": {
-        "sha": "ec17618f81944f13b95043ff82e676fb1eeb1b0b",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/ec17618f81944f13b95043ff82e676fb1eeb1b0b"
+      "event": "referenced",
+      "id": 37445187411,
+      "node_id": "REFE_lADOABII588AAAABfl52Sc8AAAAIt-g3Uw",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/37445187411",
+      "actor": {
+        "login": "pablomartin4btc",
+        "id": 110166421,
+        "node_id": "U_kgDOBpEBlQ",
+        "avatar_url": "https://avatars.githubusercontent.com/u/110166421?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/pablomartin4btc",
+        "html_url": "https://github.com/pablomartin4btc",
+        "followers_url": "https://api.github.com/users/pablomartin4btc/followers",
+        "following_url": "https://api.github.com/users/pablomartin4btc/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/pablomartin4btc/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/pablomartin4btc/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/pablomartin4btc/subscriptions",
+        "organizations_url": "https://api.github.com/users/pablomartin4btc/orgs",
+        "repos_url": "https://api.github.com/users/pablomartin4btc/repos",
+        "events_url": "https://api.github.com/users/pablomartin4btc/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/pablomartin4btc/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
       },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/c8b4feac9ce62112db34cbf6e814fd879130b0eb",
-          "sha": "c8b4feac9ce62112db34cbf6e814fd879130b0eb",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/c8b4feac9ce62112db34cbf6e814fd879130b0eb"
-        }
-      ],
-      "message": "script: add AnalyzeDescriptor() for multisig setups\n\nTell whether a parsed descriptor is a recognized k-of-n multisig setup,\nusing only its structure (no wallet). This is the check a participant\nneeds before importing a descriptor received from a coordinator.\n\nRecognized shapes are wsh((sorted)multi) and tr(K,(sorted)multi_a) with\na single leaf, where K is the BIP 341 NUMS point or a musig() of at\nleast k distinct cosigners. Every cosigner must be an extended key other\nthan the NUMS point, with an unhardened ranged derivation that can\nderive addresses, every musig() participant must be derivable without\nprivate keys, and the internal key must derive within the maximum BIP32\ndepth. Anything else is reported as unrecognized with the reasons, each\nlisting the keys involved, and no setup is claimed for it: no threshold,\ncosigners, sorting or key path.\n\nTwo cosigner slots are the same holder if they share a root key, derive\nthe same key at the first address, or one has the key of the other's\nunhardened child xpub (checked by deriving it). Keys are compared\nwithout their chain codes or parity: whoever holds a private key holds\nthe key of either parity, with any chain code. Slots linked through a\nchain of these are one group. Core accepts such descriptors, and fewer\nsigners than the threshold can spend from them. A hardened child can't\nbe derived from the xpub, so it is not linked to it. Likewise, musig()\nparticipants that share a root key or derive the same key are one\nparticipant. The groups are found with lookups rather than by comparing\nevery pair, as a musig() can have any number of participants, and a\nchild is derived only from the first of the xpubs sharing a root key, as\nany number of them can share a fingerprint.\n\nFor multipath descriptors every branch is analyzed and must be the same\nsetup, and the issues of every branch are returned, each once. The\ndescriptor_parse fuzz targets check the analysis invariants.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-14T05:58:56Z"
-      },
-      "sha": "c734a445bbf418cea3a53bc56bca30c3482f30f4"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDFkNzNmNTFmMzAxODczMWJmOGM5OThlNTg4YWFlMzMzNTFkYzQ1ODQ",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/1d73f51f3018731bf8c998e588aae33351dc4584",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/1d73f51f3018731bf8c998e588aae33351dc4584",
-      "tree": {
-        "sha": "fd3f8b873e90f5f2dff581c5b8f70b6b757f487b",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/fd3f8b873e90f5f2dff581c5b8f70b6b757f487b"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/c734a445bbf418cea3a53bc56bca30c3482f30f4",
-          "sha": "c734a445bbf418cea3a53bc56bca30c3482f30f4",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/c734a445bbf418cea3a53bc56bca30c3482f30f4"
-        }
-      ],
-      "message": "rpc: move descriptor key JSON helpers to a shared file\n\nMove the code that turns a descriptor's key occurrences into JSON, and\nthe help for those fields, from rpc/output_script.cpp (node library) to\nrpc/descriptor_util.cpp (common library), so a wallet RPC can return the\nsame fields. The multisig analysis helpers are added there next.\n\nMove-only, apart from exposing the functions and the help fields. Review\nwith --color-moved=dimmed-zebra --color-moved-ws=allow-indentation-change.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-26T04:54:03Z"
-      },
-      "sha": "1d73f51f3018731bf8c998e588aae33351dc4584"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDJiYmZiYWYwNzI2Nzg3ZDc2ZDNmZGQ1NzNlYzQyMTBhYmYxZThlYTM",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3",
-      "tree": {
-        "sha": "52aca17f6530c5366c61db926ae225c8c767035e",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/52aca17f6530c5366c61db926ae225c8c767035e"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/1d73f51f3018731bf8c998e588aae33351dc4584",
-          "sha": "1d73f51f3018731bf8c998e588aae33351dc4584",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/1d73f51f3018731bf8c998e588aae33351dc4584"
-        }
-      ],
-      "message": "rpc: add multisig analysis to getdescriptorinfo verbose\n\nReturn the result of AnalyzeDescriptor() as an \"analysis\" object next to\n\"keys\" and \"policy\", referring to the same key IDs. This gives users and\ntools such as a multisig setup wizard the setup check without parsing\nthe descriptor string or loading a wallet.\n\nFor a multipath descriptor, \"keys\" and \"policy\" still describe the first\npath, while the analysis checks every path. An unrecognized descriptor\nreturns only its issues.\n\nThe JSON helpers and help for the analysis go in rpc/descriptor_util.cpp,\nnext to the key ones, so the wallet RPC can return the same fields.",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-26T04:54:13Z"
-      },
-      "sha": "2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDRmODFjZDkzNzk0NzA2YzFiZmE1NTNhOTEyZDE5ZmQ0YjgxMWU3ZWI",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/4f81cd93794706c1bfa553a912d19fd4b811e7eb",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/4f81cd93794706c1bfa553a912d19fd4b811e7eb",
-      "tree": {
-        "sha": "a7368fb172433357f95547a878994330c006cc9a",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/a7368fb172433357f95547a878994330c006cc9a"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3",
-          "sha": "2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/2bbfbaf0726787d76d3fdd573ec4210abf1e8ea3"
-        }
-      ],
-      "message": "wallet: add analyzeDescriptor to the wallet interface\n\nCombine AnalyzeDescriptor() with what only the wallet knows: which of\nthe descriptor's keys it holds, and so whether it can sign. Also return\nthe first address of each path (e.g. receive and change), which\nparticipants can compare as a quick check that they built the same\nwallet; only comparing the descriptors confirms it. For a path with\nseveral scripts, like combo(), that is the first script with an address,\nas deriveaddresses lists. Any descriptor is accepted; the multisig\nanalysis tells whether it is a recognized setup. Whether the descriptor\ncontains private keys is returned too: whoever holds it can sign for\nthose keys, so a received setup shouldn't have any.\n\nAn extended key is the wallet's if it is one of the wallet's HD keys, or\nif deriving the rest of its origin path from one of them gives the same\nkey: from the HD key with the origin fingerprint, or after the origin\nthe wallet's descriptors give that HD key, e.g. an account xprv imported\nwith its master's origin. It is mine only if a descriptor holding it also\nholds its private key, as in gethdkeys: the wallet signs with each\ndescriptor's own keys. A cosigner key usually has a hardened origin\npath, so checking it needs the private key. A locked wallet is not an\nerror: such keys are reported as unknown, and the caller can ask the\nuser to unlock and retry, even when the wallet also holds the key\nwithout its private key. Only the one candidate key is decrypted, and\nnone when the key is one of the wallet's HD keys itself, which is\nchecked first.\n\nA constant key is the wallet's if the wallet stores its private key, or\nif it was derived from one of the wallet's HD keys, checked the same way\nfrom its origin: the one in the descriptor, or the one the wallet\nrecorded when it derived the key, as for a public key from\ngetaddressinfo. The new DescriptorScriptPubKeyMan::GetPubKeyOrigin()\nreturns that recorded origin without any private key. A key the wallet\nhas derived is at least watch-only.\n\nKeys the wallet holds only as musig() participants are matched too, even\nthough GetHDPubKeys() (and so gethdkeys) leaves them out.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-15T22:15:23Z"
-      },
-      "sha": "4f81cd93794706c1bfa553a912d19fd4b811e7eb"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKDdiM2U5YmY5NDNlYzJiY2Y3NTEzMmU1ZWI1OWNmMzIzZjQwMTZhZDY",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6",
-      "tree": {
-        "sha": "427063edb47c769bbf66bf2e847ed2ec0b6c8879",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/427063edb47c769bbf66bf2e847ed2ec0b6c8879"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/4f81cd93794706c1bfa553a912d19fd4b811e7eb",
-          "sha": "4f81cd93794706c1bfa553a912d19fd4b811e7eb",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/4f81cd93794706c1bfa553a912d19fd4b811e7eb"
-        }
-      ],
-      "message": "wallet, rpc: add analyzedescriptor\n\nExpose the wallet's descriptor analysis as an RPC: the same keys and\nmultisig analysis as getdescriptorinfo verbose, plus which keys this\nwallet holds, whether it can sign, the first address of each path that\nparticipants compare, and hasprivatekeys, as in getdescriptorinfo. Any\ndescriptor is accepted.\n\nIt follows the usual wallet RPC rules (-rpcwallet when several wallets\nare loaded, unavailable with -disablewallet). A locked wallet is not an\nerror: keys that need a private key to check are reported as \"unknown\"\nand can_sign is left out. Without a wallet, getdescriptorinfo verbose\ngives the rest.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-15T22:29:03Z"
-      },
-      "sha": "7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6"
-    },
-    {
-      "event": "committed",
-      "id": null,
-      "node_id": "C_kwDOABII59oAKGJlN2EyZDFjZmQ5N2NmM2ZmNWU3NjgyYTJlYzc5ZDZmYzE5MDdiOTM",
-      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
-      "actor": null,
-      "commit_id": null,
-      "commit_url": null,
-      "created_at": null,
-      "html_url": "https://github.com/bitcoin/bitcoin/commit/be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
-      "tree": {
-        "sha": "31341fefdb6c16999cfac91fd6b2efd453dd63de",
-        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/31341fefdb6c16999cfac91fd6b2efd453dd63de"
-      },
-      "verification": {
-        "verified": false,
-        "reason": "unsigned",
-        "payload": null,
-        "signature": null
-      },
-      "parents": [
-        {
-          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6",
-          "sha": "7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6",
-          "html_url": "https://github.com/bitcoin/bitcoin/commit/7b3e9bf943ec2bcf75132e5eb59cf323f4016ad6"
-        }
-      ],
-      "message": "doc: add release note for #36885",
-      "committer": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-27T07:01:12Z"
-      },
-      "author": {
-        "name": "pablomartin4btc",
-        "email": "pablomartin4btc@gmail.com",
-        "date": "2026-11-16T05:49:12Z"
-      },
-      "sha": "be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93"
+      "commit_id": "be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
+      "commit_url": "https://api.github.com/repos/pablomartin4btc/bitcoin/commits/be7a2d1cfd97cf3ff5e7682a2ec79d6fc1907b93",
+      "created_at": "2026-11-27T07:23:45Z"
     },
     {
       "event": "head_ref_force_pushed",
@@ -2305,6 +1817,437 @@
       },
       "html_url": "https://github.com/bitcoin/bitcoin/pull/36885#issuecomment-7570499785",
       "issue_url": "https://api.github.com/repos/bitcoin/bitcoin/issues/36885"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDQzN2U4ZTQwOTcwMmM4ZmFmN2YwNzY1OTgwMjk1NTA2ODAyY2ZmMDU",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/437e8e409702c8faf7f0765980295506802cff05",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/437e8e409702c8faf7f0765980295506802cff05",
+      "tree": {
+        "sha": "eb0584f14d5c10565fa82c21f99d7848292d5c23",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/eb0584f14d5c10565fa82c21f99d7848292d5c23"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/01b7115f2e2204185d8b4fa83c79b558848c7d7b",
+          "sha": "01b7115f2e2204185d8b4fa83c79b558848c7d7b",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/01b7115f2e2204185d8b4fa83c79b558848c7d7b"
+        }
+      ],
+      "message": "script: expose key expression structure\n\nInspect parsed key expressions through the PubkeyProvider interface\nwithout serialization, derivation, or key access.\n\nReturn owned constant, BIP32, and MuSig records with numeric paths,\nwildcards, and explicit origins. Report x-only constant keys in their\neven form, as their serialization does, so a private key and its\npublic form inspect the same. Preserve participant order and\nmultiplicity using result-local links independent of cache indices.\nThe result is linear in the size of the key expression.\n\nTest public/private inputs, hardened aliases, multipath branches,\nparticipant and aggregate derivation, ownership of results, deep paths\nand wide participant lists, and unchanged cached and uncached\nderivation.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:39Z"
+      },
+      "author": {
+        "name": "w0xlt",
+        "email": "94266259+w0xlt@users.noreply.github.com",
+        "date": "2026-10-20T12:26:21Z"
+      },
+      "sha": "437e8e409702c8faf7f0765980295506802cff05"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDhhOGMyMGJkN2UzZDMzODIxZjE4ZDc0NWFjNmZlYmUyMzA2Yjk0OGI",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8a8c20bd7e3d33821f18d745ac6febe2306b948b",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/8a8c20bd7e3d33821f18d745ac6febe2306b948b",
+      "tree": {
+        "sha": "67828b8ec7ae2019331d12abc2a77ec81c16cfac",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/67828b8ec7ae2019331d12abc2a77ec81c16cfac"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/437e8e409702c8faf7f0765980295506802cff05",
+          "sha": "437e8e409702c8faf7f0765980295506802cff05",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/437e8e409702c8faf7f0765980295506802cff05"
+        }
+      ],
+      "message": "script: identify descriptor key occurrences\n\nExpose an inventory of public key expressions on parsed and inferred\ndescriptors. Give each occurrence a result-local ID so repeated keys\nand providers sharing cache indices remain distinct. Remap MuSig\nparticipant links into the complete inventory.\n\nRecord signing roles from descriptor context, including compressed\nTaproot keys and full-key MuSig participants. Reuse provider inspection\nwithout expansion, private-key access, or subtree serialization. The\ntraversal is iterative and the inventory is linear in the descriptor.\n\nTest parsed, inferred, and multipath-cloned descriptors, role\nboundaries, duplicates, participant links, owned public results, opaque\nforms, and large policies. Check inventory integrity throughout the\nexisting descriptor fixtures, and check that each fixture's private\nform, public form, and re-parsed public serialization have equal\ninventories.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:39Z"
+      },
+      "author": {
+        "name": "w0xlt",
+        "email": "94266259+w0xlt@users.noreply.github.com",
+        "date": "2026-10-20T12:28:48Z"
+      },
+      "sha": "8a8c20bd7e3d33821f18d745ac6febe2306b948b"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGFlMjEyMzc5NjVlMWZkNzFiNzg0ZjJlMGMwNThkNDc0N2NmNzI4ZGY",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ae21237965e1fd71b784f2e0c058d4747cf728df",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/ae21237965e1fd71b784f2e0c058d4747cf728df",
+      "tree": {
+        "sha": "6713b3cf29b01cf6090e41b7217a43bf4af84379",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/6713b3cf29b01cf6090e41b7217a43bf4af84379"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8a8c20bd7e3d33821f18d745ac6febe2306b948b",
+          "sha": "8a8c20bd7e3d33821f18d745ac6febe2306b948b",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/8a8c20bd7e3d33821f18d745ac6febe2306b948b"
+        }
+      ],
+      "message": "script: expose descriptor policy nodes\n\nExpose an owned policy tree with typed descriptor and Miniscript\noperators, local values and data, explicit child roles, and references\nto the public key occurrence inventory. Preserve Taproot leaf order and\ndepths, and keep raw scripts and addresses explicitly opaque.\n\nBuild key occurrences and policy nodes in one iterative traversal\nwithout serializing subtrees, so the result is linear in the\ndescriptor and each key argument's occurrence ID is known when its\npolicy node is created. The key inventory becomes the policy's key\nlist. Map Miniscript operands through provider-local indices so\ninferred and cloned descriptors retain their correct key references.\n\nCover structure, thresholds, hashes, opaque forms, reference integrity,\nand exact node counts. Check linear retained structure for 3,200 nested\ntimelocks and 1,024 Taproot leaves, and exercise parsed and inferred\npolicies, including MuSig participant links, in the descriptor fuzz\ntargets.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:39Z"
+      },
+      "author": {
+        "name": "w0xlt",
+        "email": "94266259+w0xlt@users.noreply.github.com",
+        "date": "2026-10-20T12:01:52Z"
+      },
+      "sha": "ae21237965e1fd71b784f2e0c058d4747cf728df"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGUxYTMxMmRlMDNmYzc1M2YwMDJiZTA4NWY3MzYzMzI4ZjQ2NDY5ZDY",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e1a312de03fc753f002be085f7363328f46469d6",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/e1a312de03fc753f002be085f7363328f46469d6",
+      "tree": {
+        "sha": "8246a6ca274c09de581c0e24cf6ebf9fd53eca11",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/8246a6ca274c09de581c0e24cf6ebf9fd53eca11"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ae21237965e1fd71b784f2e0c058d4747cf728df",
+          "sha": "ae21237965e1fd71b784f2e0c058d4747cf728df",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/ae21237965e1fd71b784f2e0c058d4747cf728df"
+        }
+      ],
+      "message": "rpc: add verbose option to getdescriptorinfo\n\nWith verbose=true, getdescriptorinfo also returns the descriptor's key\noccurrences and policy structure, built from Descriptor::GetPolicy().\n\nBoth are flat arrays whose indices are the IDs used within the result,\nso deep policies do not become deeply nested JSON. Keys report their\nrole, public key material, derivation, and origin. Private keys in the\ninput are reported by their public form. Policy nodes name their\ndescriptor function or Miniscript fragment, and each child edge states\nits role in the parent, or its depth for a Taproot leaf.\n\nMark the new fields as experimental, since their names form a new\ninterface. Test the output for wsh, Taproot with MuSig, each child\nrole, hashes, sorted multisig, opaque scripts, private keys, and\nmultipath descriptors.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:39Z"
+      },
+      "author": {
+        "name": "w0xlt",
+        "email": "94266259+w0xlt@users.noreply.github.com",
+        "date": "2026-10-21T19:41:41Z"
+      },
+      "sha": "e1a312de03fc753f002be085f7363328f46469d6"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGZmMjljYzM2NGZlZWE0NmVmZWM5MDFhYjliOTc5NDQ0MjFkZmU1Y2M",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ff29cc364feea46efec901ab9b97944421dfe5cc",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/ff29cc364feea46efec901ab9b97944421dfe5cc",
+      "tree": {
+        "sha": "74b67a309f0a1ee6efb2285b5d97e2d1f022c6da",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/74b67a309f0a1ee6efb2285b5d97e2d1f022c6da"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e1a312de03fc753f002be085f7363328f46469d6",
+          "sha": "e1a312de03fc753f002be085f7363328f46469d6",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/e1a312de03fc753f002be085f7363328f46469d6"
+        }
+      ],
+      "message": "script: add AnalyzeDescriptor() for multisig setups\n\nTell whether a parsed descriptor is a recognized k-of-n multisig setup,\nusing only its structure (no wallet). This is the check a participant\nneeds before importing a descriptor received from a coordinator.\n\nRecognized shapes are wsh((sorted)multi) and tr(K,(sorted)multi_a) with\na single leaf, where K is the BIP 341 NUMS point or a musig() of at\nleast k distinct cosigners. Every cosigner must be an extended key other\nthan the NUMS point, with an unhardened ranged derivation that can\nderive addresses, every musig() participant must be derivable without\nprivate keys, and the internal key must derive within the maximum BIP32\ndepth. Anything else is reported as unrecognized with the reasons, each\nlisting the keys involved, and no setup is claimed for it: no threshold,\ncosigners, sorting or key path.\n\nTwo cosigner slots are the same holder if they share a root key, derive\nthe same key at the first address, or one has the key of the other's\nunhardened child xpub (checked by deriving it). Keys are compared\nwithout their chain codes or parity: whoever holds a private key holds\nthe key of either parity, with any chain code. Slots linked through a\nchain of these are one group. Core accepts such descriptors, and fewer\nsigners than the threshold can spend from them. A hardened child can't\nbe derived from the xpub, so it is not linked to it. Likewise, musig()\nparticipants that share a root key or derive the same key are one\nparticipant. The groups are found with lookups rather than by comparing\nevery pair, as a musig() can have any number of participants, and a\nchild is derived only from the first of the xpubs sharing a root key, as\nany number of them can share a fingerprint.\n\nFor multipath descriptors every branch is analyzed and must be the same\nsetup, and the issues of every branch are returned, each once. The\ndescriptor_parse fuzz targets check the analysis invariants.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-14T05:58:56Z"
+      },
+      "sha": "ff29cc364feea46efec901ab9b97944421dfe5cc"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDhiNTg1MGY1OTc5MjcxNDgzYzdiZDZkMWE4NDJiMmNlOWI3ZDU3ZDA",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8b5850f5979271483c7bd6d1a842b2ce9b7d57d0",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/8b5850f5979271483c7bd6d1a842b2ce9b7d57d0",
+      "tree": {
+        "sha": "fb6d1141358e5e5906bb00838a8482c1519b1db0",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/fb6d1141358e5e5906bb00838a8482c1519b1db0"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/ff29cc364feea46efec901ab9b97944421dfe5cc",
+          "sha": "ff29cc364feea46efec901ab9b97944421dfe5cc",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/ff29cc364feea46efec901ab9b97944421dfe5cc"
+        }
+      ],
+      "message": "rpc: move descriptor key JSON helpers to a shared file\n\nMove the code that turns a descriptor's key occurrences into JSON, and\nthe help for those fields, from rpc/output_script.cpp (node library) to\nrpc/descriptor_util.cpp (common library), so a wallet RPC can return the\nsame fields. The multisig analysis helpers are added there next.\n\nMove-only, apart from exposing the functions and the help fields. Review\nwith --color-moved=dimmed-zebra --color-moved-ws=allow-indentation-change.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-26T04:54:03Z"
+      },
+      "sha": "8b5850f5979271483c7bd6d1a842b2ce9b7d57d0"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGUyYjU2ODBlNGIzMDYyYTJjMzdjMmRhNmQ5MTEzMGRiYzg3ODQwNGI",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e2b5680e4b3062a2c37c2da6d91130dbc878404b",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/e2b5680e4b3062a2c37c2da6d91130dbc878404b",
+      "tree": {
+        "sha": "351e0b1c24922c5bd53152dd968a3943df93ff82",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/351e0b1c24922c5bd53152dd968a3943df93ff82"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/8b5850f5979271483c7bd6d1a842b2ce9b7d57d0",
+          "sha": "8b5850f5979271483c7bd6d1a842b2ce9b7d57d0",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/8b5850f5979271483c7bd6d1a842b2ce9b7d57d0"
+        }
+      ],
+      "message": "rpc: add multisig analysis to getdescriptorinfo verbose\n\nReturn the result of AnalyzeDescriptor() as an \"analysis\" object next to\n\"keys\" and \"policy\", referring to the same key IDs. This gives users and\ntools such as a multisig setup wizard the setup check without parsing\nthe descriptor string or loading a wallet.\n\nFor a multipath descriptor, \"keys\" and \"policy\" still describe the first\npath, while the analysis checks every path. An unrecognized descriptor\nreturns only its issues.\n\nThe JSON helpers and help for the analysis go in rpc/descriptor_util.cpp,\nnext to the key ones, so the wallet RPC can return the same fields.",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-26T04:54:13Z"
+      },
+      "sha": "e2b5680e4b3062a2c37c2da6d91130dbc878404b"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDEyYjM0YzE1OWMyMDY3MTQxOGYwNjZiMWQ3MDcxM2MwZjQ2MDEzODc",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/12b34c159c20671418f066b1d70713c0f4601387",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/12b34c159c20671418f066b1d70713c0f4601387",
+      "tree": {
+        "sha": "4d39403d535221f3c92bd3f71dddd6c89102399f",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/4d39403d535221f3c92bd3f71dddd6c89102399f"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/e2b5680e4b3062a2c37c2da6d91130dbc878404b",
+          "sha": "e2b5680e4b3062a2c37c2da6d91130dbc878404b",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/e2b5680e4b3062a2c37c2da6d91130dbc878404b"
+        }
+      ],
+      "message": "wallet: add analyzeDescriptor to the wallet interface\n\nCombine AnalyzeDescriptor() with what only the wallet knows: which of\nthe descriptor's keys it holds, and so whether it can sign. Also return\nthe first address of each path (e.g. receive and change), which\nparticipants can compare as a quick check that they built the same\nwallet; only comparing the descriptors confirms it. For a path with\nseveral scripts, like combo(), that is the first script with an address,\nas deriveaddresses lists. Any descriptor is accepted; the multisig\nanalysis tells whether it is a recognized setup. Whether the descriptor\ncontains private keys is returned too: whoever holds it can sign for\nthose keys, so a received setup shouldn't have any.\n\nAn extended key is the wallet's if it is one of the wallet's HD keys, or\nif deriving the rest of its origin path from one of them gives the same\nkey: from the HD key with the origin fingerprint, or after the origin\nthe wallet's descriptors give that HD key, e.g. an account xprv imported\nwith its master's origin. It is mine only if a descriptor holding it also\nholds its private key, as in gethdkeys: the wallet signs with each\ndescriptor's own keys. A cosigner key usually has a hardened origin\npath, so checking it needs the private key. A locked wallet is not an\nerror: such keys are reported as unknown, and the caller can ask the\nuser to unlock and retry, even when the wallet also holds the key\nwithout its private key. Only the one candidate key is decrypted, and\nnone when the key is one of the wallet's HD keys itself, which is\nchecked first.\n\nA constant key is the wallet's if the wallet stores its private key, or\nif it was derived from one of the wallet's HD keys, checked the same way\nfrom its origin: the one in the descriptor, or the one the wallet\nrecorded when it derived the key, as for a public key from\ngetaddressinfo. The new DescriptorScriptPubKeyMan::GetPubKeyOrigin()\nreturns that recorded origin without any private key. A key the wallet\nhas derived is at least watch-only.\n\nKeys the wallet holds only as musig() participants are matched too, even\nthough GetHDPubKeys() (and so gethdkeys) leaves them out.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-15T22:15:23Z"
+      },
+      "sha": "12b34c159c20671418f066b1d70713c0f4601387"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKDU0MDQwMjE1YjQwZmQzMWJkN2NmM2U5ZGY4ZTA0NTIzMTMwOGQ4Njg",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/54040215b40fd31bd7cf3e9df8e045231308d868",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/54040215b40fd31bd7cf3e9df8e045231308d868",
+      "tree": {
+        "sha": "2339752feea2b707b7745d85d3b51c4caa12d509",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/2339752feea2b707b7745d85d3b51c4caa12d509"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/12b34c159c20671418f066b1d70713c0f4601387",
+          "sha": "12b34c159c20671418f066b1d70713c0f4601387",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/12b34c159c20671418f066b1d70713c0f4601387"
+        }
+      ],
+      "message": "wallet, rpc: add analyzedescriptor\n\nExpose the wallet's descriptor analysis as an RPC: the same keys and\nmultisig analysis as getdescriptorinfo verbose, plus which keys this\nwallet holds, whether it can sign, the first address of each path that\nparticipants compare, and hasprivatekeys, as in getdescriptorinfo. Any\ndescriptor is accepted.\n\nIt follows the usual wallet RPC rules (-rpcwallet when several wallets\nare loaded, unavailable with -disablewallet). A locked wallet is not an\nerror: keys that need a private key to check are reported as \"unknown\"\nand can_sign is left out. Without a wallet, getdescriptorinfo verbose\ngives the rest.\n\nCo-authored-by: w0xlt <w0xlt@users.noreply.github.com>",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-15T22:29:03Z"
+      },
+      "sha": "54040215b40fd31bd7cf3e9df8e045231308d868"
+    },
+    {
+      "event": "committed",
+      "id": null,
+      "node_id": "C_kwDOABII59oAKGI2MzAxNjU2ZWYyN2IxZWFhMjBlNDVjMDQxZTNiM2I5MGZhNTQyMjQ",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/b6301656ef27b1eaa20e45c041e3b3b90fa54224",
+      "actor": null,
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": null,
+      "html_url": "https://github.com/bitcoin/bitcoin/commit/b6301656ef27b1eaa20e45c041e3b3b90fa54224",
+      "tree": {
+        "sha": "ace3a3a97de45517192bae92830c4d45900b3ac1",
+        "url": "https://api.github.com/repos/bitcoin/bitcoin/git/trees/ace3a3a97de45517192bae92830c4d45900b3ac1"
+      },
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "payload": null,
+        "signature": null
+      },
+      "parents": [
+        {
+          "url": "https://api.github.com/repos/bitcoin/bitcoin/git/commits/54040215b40fd31bd7cf3e9df8e045231308d868",
+          "sha": "54040215b40fd31bd7cf3e9df8e045231308d868",
+          "html_url": "https://github.com/bitcoin/bitcoin/commit/54040215b40fd31bd7cf3e9df8e045231308d868"
+        }
+      ],
+      "message": "doc: add release note for #36885",
+      "committer": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-12-10T16:39:40Z"
+      },
+      "author": {
+        "name": "pablomartin4btc",
+        "email": "pablomartin4btc@gmail.com",
+        "date": "2026-11-16T05:49:12Z"
+      },
+      "sha": "b6301656ef27b1eaa20e45c041e3b3b90fa54224"
+    },
+    {
+      "event": "head_ref_force_pushed",
+      "id": 38916594606,
+      "node_id": "HRFPE_lADOABII588AAAABfl52Sc8AAAAJD5wbrg",
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/issues/events/38916594606",
+      "actor": {
+        "login": "pablomartin4btc",
+        "id": 110166421,
+        "node_id": "U_kgDOBpEBlQ",
+        "avatar_url": "https://avatars.githubusercontent.com/u/110166421?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/pablomartin4btc",
+        "html_url": "https://github.com/pablomartin4btc",
+        "followers_url": "https://api.github.com/users/pablomartin4btc/followers",
+        "following_url": "https://api.github.com/users/pablomartin4btc/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/pablomartin4btc/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/pablomartin4btc/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/pablomartin4btc/subscriptions",
+        "organizations_url": "https://api.github.com/users/pablomartin4btc/orgs",
+        "repos_url": "https://api.github.com/users/pablomartin4btc/repos",
+        "events_url": "https://api.github.com/users/pablomartin4btc/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/pablomartin4btc/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "commit_id": "b6301656ef27b1eaa20e45c041e3b3b90fa54224",
+      "commit_url": "https://api.github.com/repos/pablomartin4btc/bitcoin/commits/b6301656ef27b1eaa20e45c041e3b3b90fa54224",
+      "created_at": "2026-12-10T16:55:02Z"
     }
   ],
   "comments": []
