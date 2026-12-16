@@ -52,11 +52,11 @@
       }
     ],
     "created_at": "2026-01-24T19:46:16Z",
-    "updated_at": "2026-12-14T21:26:00Z",
+    "updated_at": "2026-12-16T04:17:25Z",
     "mergeable": true,
     "mergeable_state": "blocked",
     "merged": false,
-    "merge_commit_sha": "41df196efb1e09e7dd8f4d85cecd23bcc738c41e",
+    "merge_commit_sha": "e95ad2286d7dbf3ec953752605f2b96570dd53c7",
     "assignees": [],
     "requested_reviewers": [
       {
@@ -387,10 +387,10 @@
         "svn_url": "https://github.com/bitcoin/bitcoin",
         "homepage": "https://bitcoincore.org/en/download",
         "language": "C++",
-        "forks_count": 39726,
-        "stargazers_count": 92430,
-        "watchers_count": 92430,
-        "size": 335321,
+        "forks_count": 39705,
+        "stargazers_count": 92454,
+        "watchers_count": 92454,
+        "size": 335414,
         "default_branch": "master",
         "open_issues_count": 883,
         "is_template": false,
@@ -409,9 +409,9 @@
         "archived": false,
         "disabled": false,
         "visibility": "public",
-        "pushed_at": "2026-12-14T17:33:55Z",
+        "pushed_at": "2026-12-16T02:42:00Z",
         "created_at": "2010-12-19T15:16:43Z",
-        "updated_at": "2026-12-14T21:03:57Z",
+        "updated_at": "2026-12-16T04:37:51Z",
         "allow_forking": true,
         "license": {
           "key": "mit",
@@ -441,7 +441,7 @@
     "deletions": 181,
     "changed_files": 11,
     "commits": 8,
-    "review_comments": 50,
+    "review_comments": 51,
     "comments": 19
   },
   "events": [
@@ -7810,6 +7810,60 @@
       "start_side": null,
       "line": 370,
       "original_line": 370,
+      "side": "RIGHT"
+    },
+    {
+      "url": "https://api.github.com/repos/bitcoin/bitcoin/pulls/comments/4940715759",
+      "pull_request_review_id": 6364764592,
+      "id": 4940715759,
+      "node_id": "PRRC_kwDOABII588AAAABJn1W7w",
+      "diff_hunk": "@@ -120,71 +147,355 @@ class FastWalletRescanFilter\n       */\n     std::map<uint256, int32_t> m_last_range_ends;\n     GCSFilter::ElementSet m_filter_set;\n+};\n \n-    void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)\n-    {\n-        for (const auto& script_pub_key : desc_spkm->GetScriptPubKeys(last_range_end)) {\n-            m_filter_set.emplace(script_pub_key.begin(), script_pub_key.end());\n+//! Blocks checked per thread-pool task, amortizing the per-task scheduling cost.\n+static constexpr size_t BLOCKS_PER_FILTER_TASK{2};\n+//! Minimum window size, in blocks.\n+static constexpr size_t MIN_WINDOW_SIZE{2 * BLOCKS_PER_FILTER_TASK};\n+//! Maximum window size, in tasks per thread.\n+static constexpr size_t WINDOW_MAX_TASKS_PER_THREAD{2};\n+//! Divisor applied to the window size on every keypool top-up.\n+static constexpr size_t WINDOW_SHRINK_DIVISOR{4};\n+//! Factor applied to the window size when it grows.\n+static constexpr size_t WINDOW_GROWTH_FACTOR{2};\n+//! Maximum windows' worth of blocks queued for delivery or being checked.\n+static constexpr size_t READ_AHEAD_WINDOWS{2};\n+\n+enum class FilterRes {\n+    NoMatch,\n+    Match,\n+    NoFilter,\n+};\n+\n+/**\n+ * Checks block filters in parallel, one thread-pool task per\n+ * BLOCKS_PER_FILTER_TASK blocks, delivering verdicts in block order.\n+ *\n+ * Checks are queued ahead of delivery to keep the workers busy. A keypool\n+ * top-up makes that read-ahead wasted work (it is drained and its NoMatch\n+ * verdicts re-checked), so the window size shrinks on every top-up and grows\n+ * while there are none.\n+ *\n+ * In-flight checks read the filter's set unsynchronized, so the filter must\n+ * outlive the checker and be updated only through UpdateFilter().\n+ */\n+class ParallelFilterChecker {\n+    using Future = std::future<std::vector<FilterRes>>;\n+\n+    struct InFlightTask {\n+        std::vector<ChainScanner::QueuedBlock> blocks;\n+        Future future;\n+    };\n+\n+    interfaces::Chain& m_chain;\n+    FastWalletRescanFilter& m_filter;\n+    //! Destroying the pool runs its queued checks and joins the workers, so\n+    //! in-flight checks finish while the filter is still alive.\n+    ThreadPool m_pool;\n+    const size_t m_max_window_size;\n+    //! Number of blocks read and submitted at once.\n+    size_t m_window_size;\n+    size_t m_delivered_since_resize{0};\n+    //! Checked blocks with their verdicts, oldest first.\n+    std::deque<std::pair<ChainScanner::QueuedBlock, FilterRes>> m_results;\n+    //! Submitted tasks, in block order.\n+    std::deque<InFlightTask> m_in_flight;\n+    size_t m_in_flight_blocks{0};\n+\n+    //! Start checking the blocks against the scripts, which must outlive the checks.\n+    std::vector<Future> StartChecks(const std::vector<uint256>& hashes, const GCSFilter::ElementSet& scripts) {\n+        if (hashes.empty()) return {};\n+        std::vector<std::function<std::vector<FilterRes>()>> tasks;\n+        tasks.reserve((hashes.size() + BLOCKS_PER_FILTER_TASK - 1) / BLOCKS_PER_FILTER_TASK);\n+        for (size_t begin = 0; begin < hashes.size(); begin += BLOCKS_PER_FILTER_TASK) {\n+            const size_t end = std::min(begin + BLOCKS_PER_FILTER_TASK, hashes.size());\n+            std::vector<uint256> task_hashes(hashes.begin() + begin, hashes.begin() + end);\n+            tasks.emplace_back([&chain = m_chain, &scripts, task_hashes = std::move(task_hashes)] {\n+                std::vector<FilterRes> res;\n+                res.reserve(task_hashes.size());\n+                for (const auto& hash : task_hashes) {\n+                    const auto matches = chain.blockFilterMatchesAny(BlockFilterType::BASIC, hash, scripts);\n+                    if (!matches.has_value()) res.push_back(FilterRes::NoFilter);\n+                    else res.push_back(*matches ? FilterRes::Match : FilterRes::NoMatch);\n+                }\n+                return res;\n+            });\n         }\n+\n+        auto futures = m_pool.Submit(std::move(tasks));\n+        // The pool is private and never stopped while the checker exists.\n+        Assume(futures.has_value());\n+        if (!futures) return {};\n+        return std::move(*futures);\n     }\n-};\n \n-static bool ShouldFetchBlock(const FastWalletRescanFilter& filter, const uint256& block_hash, int block_height) {\n-    auto matches_block{filter.MatchesBlock(block_hash)};\n-    if (matches_block.has_value()) {\n-        if (*matches_block) {\n-            LogDebug(BCLog::SCAN, \"Fast rescan: inspect block %d [%s] (filter matched)\\n\", block_height, block_hash.ToString());\n-            return true;\n-        } else {\n-            return false;\n+    void ResizeWindow(size_t window_size) {\n+        m_window_size = std::clamp(window_size, MIN_WINDOW_SIZE, m_max_window_size);\n+        m_delivered_since_resize = 0;\n+    }\n+\n+    //! Wait for the first in-flight task in block order and move its verdicts to the results.\n+    void CollectFront() {\n+        // Run queued tasks on this thread until the front one is done.\n+        const auto front_ready = [&] {\n+            return m_in_flight.front().future.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;\n+        };\n+        while (!front_ready() && m_pool.ProcessTask()) {}\n+        InFlightTask task = std::move(m_in_flight.front());\n+        m_in_flight.pop_front();\n+        m_in_flight_blocks -= task.blocks.size();\n+        const auto verdicts = task.future.get();\n+        if (!Assume(verdicts.size() == task.blocks.size())) return;\n+        for (size_t i = 0; i < task.blocks.size(); ++i) m_results.emplace_back(task.blocks[i], verdicts[i]);\n+    }\n+\n+public:\n+    //! num_threads includes the scan thread, which also runs checks.\n+    explicit ParallelFilterChecker(interfaces::Chain& chain, FastWalletRescanFilter& filter, const std::string& thread_name, int num_threads)\n+        : m_chain(chain), m_filter(filter), m_pool(thread_name),\n+          m_max_window_size(std::max(MIN_WINDOW_SIZE, num_threads * WINDOW_MAX_TASKS_PER_THREAD * BLOCKS_PER_FILTER_TASK)),\n+          // Most rescanned blocks have no wallet activity: start at the maximum.\n+          m_window_size(m_max_window_size) {\n+        m_pool.Start(num_threads - 1);\n+    }\n+\n+    bool Empty() const { return m_results.empty() && m_in_flight.empty(); }\n+    bool HasVerdicts() const { return !m_results.empty(); }\n+    //! Number of blocks queued for delivery or being checked.\n+    size_t Queued() const { return m_results.size() + m_in_flight_blocks; }\n+    size_t WindowSize() const { return m_window_size; }\n+\n+    //! Queue the provided blocks for filter checks.\n+    void Submit(const std::vector<ChainScanner::QueuedBlock>& blocks) {\n+        std::vector<uint256> hashes;\n+        hashes.reserve(blocks.size());\n+        for (const auto& block : blocks) hashes.push_back(block.hash);\n+        auto futures = StartChecks(hashes, m_filter.GetElementSet());\n+        for (size_t i = 0; i < futures.size(); ++i) {\n+            const size_t begin = i * BLOCKS_PER_FILTER_TASK;\n+            const size_t end = std::min(begin + BLOCKS_PER_FILTER_TASK, blocks.size());\n+            m_in_flight.push_back({{blocks.begin() + begin, blocks.begin() + end}, std::move(futures[i])});\n+            m_in_flight_blocks += end - begin;\n         }\n-    } else {\n-        LogDebug(BCLog::SCAN, \"Fast rescan: inspect block %d [%s] (WARNING: block filter not found!)\\n\", block_height, block_hash.ToString());\n-        return true;\n     }\n-}\n+\n+    //! Block until results are available for processing.\n+    void Wait() {\n+        if (m_results.empty() && !m_in_flight.empty()) CollectFront();\n+    }\n+\n+    //! Wait for all in-flight tasks and move their verdicts to the results.\n+    void Drain() {\n+        while (!m_in_flight.empty()) CollectFront();\n+    }\n+\n+    //! After a keypool top-up, drain the in-flight checks, add the new scripts to the filter set,\n+    //! re-check undelivered NoMatch verdicts against them, and shrink the window.\n+    void UpdateFilter() {\n+        if (!m_filter.NeedsUpdate()) return;\n+        Drain();\n+        GCSFilter::ElementSet delta;\n+        m_filter.Update(&delta);\n+        ResizeWindow(m_window_size / WINDOW_SHRINK_DIVISOR);\n+        std::vector<uint256> hashes;\n+        for (const auto& [block, res] : m_results) {\n+            if (res == FilterRes::NoMatch) hashes.push_back(block.hash);\n+        }\n+        auto futures = StartChecks(hashes, delta);\n+        while (m_pool.ProcessTask()) {}\n+        // Wait for all checks before get() can rethrow, as they reference delta.\n+        for (const auto& future : futures) future.wait();\n+        // The verdicts are in the order of the NoMatch results they re-check.\n+        auto result{m_results.begin()};\n+        for (auto& future : futures) {\n+            for (const FilterRes res : future.get()) {\n+                while (result->second != FilterRes::NoMatch) ++result;\n+                if (res != FilterRes::NoMatch) result->second = res;\n+                ++result;\n+            }\n+        }\n+    }\n+\n+    const std::pair<ChainScanner::QueuedBlock, FilterRes>& Front() const { return m_results.front(); }\n+    //! Pop the oldest block, growing the window after a window's worth of blocks without a top-up.\n+    void Pop() {\n+        m_results.pop_front();\n+        if (++m_delivered_since_resize >= m_window_size) {\n+            ResizeWindow(m_window_size * WINDOW_GROWTH_FACTOR);\n+        }\n+    }\n+};\n } // namespace\n \n-bool ChainScanner::QueueNextBlock(const uint256& block_hash, int block_height, std::optional<std::pair<uint256, int>>& next_block, std::optional<int> max_height) {\n-    bool block_still_active = false;\n+struct ChainScanner::ScanContext {\n+    explicit ScanContext(std::optional<int> max_height_in) : max_height{max_height_in} {}\n+\n+    ScanResult result;\n+    //! Optional height limit of the scan range.\n+    const std::optional<int> max_height;\n+    //! The next block to read, if any.\n+    std::optional<QueuedBlock> next_block;\n+    std::unique_ptr<FastWalletRescanFilter> filter;\n+    //! Checks block filters in parallel; only set when -walletpar > 1.\n+    //! Declared after filter, which it references, so it is destroyed first.\n+    std::unique_ptr<ParallelFilterChecker> checker;\n+    //! Verification progress at the start and end of the scan range. Without\n+    //! max_height, the end follows the wallet's tip (see UpdateTipIfChanged()).\n+    double progress_begin{0};\n+    double progress_end{0};\n+    //! Verification progress of the last scanned or skipped block.\n+    double progress_current{0};\n+    //! The wallet's tip when progress_end was last computed.\n+    uint256 tip_hash;\n+    //! Hash and height of the last scanned, skipped or failed block.\n+    uint256 block_hash;\n+    int block_height{0};\n+    //! Height of the last progress shown in the GUI.\n+    int shown_progress_height{0};\n+    //! Set once the wallet's tip is reached or a block to scan left the active chain.\n+    bool done{false};\n+};\n+\n+std::optional<ChainScanner::QueuedBlock> ChainScanner::ReadNextBlock(ScanContext& ctx) {\n+    if (!ctx.next_block) return std::nullopt;\n+    const QueuedBlock block{*ctx.next_block};\n+    // Blocks connected after this lookup are picked up by Scan() once the\n+    // wallet's tip moves past the last processed block.\n+    ctx.next_block = FindNextBlock(ctx, block.hash, block.height);\n+    return block;\n+}\n+\n+std::optional<ChainScanner::QueuedBlock> ChainScanner::FindNextBlock(const ScanContext& ctx, const uint256& block_hash, int block_height) {\n     bool has_next_block = false;\n     uint256 next_block_hash;\n-    m_wallet.chain().findBlock(block_hash, FoundBlock().inActiveChain(block_still_active).nextBlock(FoundBlock().inActiveChain(has_next_block).hash(next_block_hash)));\n-\n-    // Queue the next block if it exists and is within range. Whether the scan\n-    // has caught up with the wallet's tip is checked after the current block\n-    // is processed, so blocks connected while it was being processed are not\n-    // missed.\n-    if (has_next_block && (!max_height || block_height < *max_height)) {\n-        next_block = {{next_block_hash, block_height + 1}};\n+    m_wallet.chain().findBlock(block_hash, FoundBlock().nextBlock(FoundBlock().inActiveChain(has_next_block).hash(next_block_hash)));\n+    if (!has_next_block || (ctx.max_height && block_height >= *ctx.max_height)) return std::nullopt;\n+    return QueuedBlock{next_block_hash, block_height + 1};\n+}\n+\n+void ChainScanner::RecordSkipped(ScanContext& ctx, const QueuedBlock& block) {\n+    ctx.result.last_scanned_block = block.hash;\n+    ctx.result.last_scanned_height = block.height;\n+    ctx.block_hash = block.hash;\n+    ctx.block_height = block.height;\n+    ctx.progress_current = m_wallet.chain().guessVerificationProgress(block.hash);\n+    StopAtWalletTip(ctx, block.height);\n+}\n+\n+void ChainScanner::StopAtWalletTip(ScanContext& ctx, int block_height) {\n+    // Re-read the wallet's tip height after the block was processed so a tip\n+    // extension that happened meanwhile is picked up. If scanning with\n+    // cs_wallet locked (AttachChain), blocks connected during rescan are\n+    // handled after scanning is complete via blockConnected notifications.\n+    // Without the lock, newly added blocks are re-processed here if the\n+    // notifications were handled and the last block height was updated.\n+    if (block_height >= WITH_LOCK(m_wallet.cs_wallet, return m_wallet.GetLastBlockHeight())) ctx.done = true;\n+}\n+\n+std::vector<ChainScanner::QueuedBlock> ChainScanner::NextBlocksSerial(ScanContext& ctx) {\n+    const auto block = ReadNextBlock(ctx);\n+    if (!block) return {};\n+\n+    if (!ctx.filter) {\n+        // Slow scan: no block filter index, inspect all blocks.\n+        return {*block};\n+    }\n+\n+    // repopulate filter with new scripts if top-up has happened since last iteration\n+    ctx.filter->Update();\n+\n+    const auto matches_block{ctx.filter->MatchesBlock(block->hash)};\n+    if (!matches_block) {\n+        LogDebug(BCLog::SCAN, \"Fast rescan: inspect block %d [%s] (WARNING: block filter not found!)\\n\", block->height, block->hash.ToString());\n+        return {*block};\n+    }\n+    if (*matches_block) {\n+        LogDebug(BCLog::SCAN, \"Fast rescan: inspect block %d [%s] (filter matched)\\n\", block->height, block->hash.ToString());\n+        return {*block};\n+    }\n+\n+    // No match: this block needs no inspection and is skipped, even if it\n+    // left the active chain.\n+    RecordSkipped(ctx, *block);\n+    return {};\n+}\n+\n+std::vector<ChainScanner::QueuedBlock> ChainScanner::NextBlocksParallel(ScanContext& ctx) {\n+    ParallelFilterChecker& checker = *ctx.checker;\n+    // Keep checks queued ahead, up to READ_AHEAD_WINDOWS windows.\n+    const auto fill_queue = [&] {\n+        if (!ctx.next_block || checker.Queued() > (READ_AHEAD_WINDOWS - 1) * checker.WindowSize()) return;\n+        std::vector<QueuedBlock> blocks;\n+        blocks.reserve(checker.WindowSize());\n+        while (blocks.size() < checker.WindowSize()) {\n+            const auto block = ReadNextBlock(ctx);",
+      "path": "src/wallet/scan.cpp",
+      "position": 383,
+      "original_position": 383,
+      "commit_id": "67940dc7573b9cbc83fdc83f086590672370ae74",
+      "original_commit_id": "67940dc7573b9cbc83fdc83f086590672370ae74",
+      "in_reply_to_id": 4920045699,
+      "user": {
+        "login": "Eunovo",
+        "id": 37949128,
+        "node_id": "MDQ6VXNlcjM3OTQ5MTI4",
+        "avatar_url": "https://avatars.githubusercontent.com/u/37949128?v=4",
+        "gravatar_id": "",
+        "url": "https://api.github.com/users/Eunovo",
+        "html_url": "https://github.com/Eunovo",
+        "followers_url": "https://api.github.com/users/Eunovo/followers",
+        "following_url": "https://api.github.com/users/Eunovo/following%7B/other_user%7D",
+        "gists_url": "https://api.github.com/users/Eunovo/gists%7B/gist_id%7D",
+        "starred_url": "https://api.github.com/users/Eunovo/starred%7B/owner%7D%7B/repo%7D",
+        "subscriptions_url": "https://api.github.com/users/Eunovo/subscriptions",
+        "organizations_url": "https://api.github.com/users/Eunovo/orgs",
+        "repos_url": "https://api.github.com/users/Eunovo/repos",
+        "events_url": "https://api.github.com/users/Eunovo/events%7B/privacy%7D",
+        "received_events_url": "https://api.github.com/users/Eunovo/received_events",
+        "type": "User",
+        "site_admin": false,
+        "name": null,
+        "patch_url": null
+      },
+      "body": "I'm not sure this is worth fixing. The chance that a rescan fails for this reason is higher than in the serial fast rescan case, but it is still negligible for mainnet.",
+      "created_at": "2026-12-16T04:17:25Z",
+      "updated_at": "2026-12-16T04:17:25Z",
+      "html_url": "https://github.com/bitcoin/bitcoin/pull/34400#discussion_r4940715759",
+      "author_association": "CONTRIBUTOR",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/bitcoin/bitcoin/pulls/comments/4940715759"
+        },
+        "pull_request": {
+          "href": "https://api.github.com/repos/bitcoin/bitcoin/pulls/34400"
+        }
+      },
+      "start_line": null,
+      "original_start_line": null,
+      "start_side": null,
+      "line": 432,
+      "original_line": 432,
       "side": "RIGHT"
     }
   ]
